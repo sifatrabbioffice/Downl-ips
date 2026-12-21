@@ -99,7 +99,7 @@ jobs:
           PY
 
       # ═══════════════════════════════════════════════════════════════════
-      # 2. Patch Cargo.toml
+      # 2. Patch Cargo.toml (staticlib + gate jni to Android)
       # ═══════════════════════════════════════════════════════════════════
       - name: "Step 2 — Patch Cargo.toml"
         shell: bash
@@ -170,35 +170,27 @@ jobs:
           echo "── [3/6] Insert [patch.crates-io] into Cargo.toml ──"
           python3 - <<'PY'
           import pathlib, os, re
-
           crate = pathlib.Path('native/maglev-core/Cargo.toml').resolve()
           root = crate.parent
           workspace_root = None
           while True:
               cand = root / 'Cargo.toml'
               if cand.exists() and '[workspace]' in cand.read_text():
-                  workspace_root = cand
-                  break
-              if root.parent == root:
-                  break
+                  workspace_root = cand; break
+              if root.parent == root: break
               root = root.parent
-
           targets = [crate]
           if workspace_root and workspace_root.resolve() != crate.resolve():
               targets.append(workspace_root)
-
           patch_dir = pathlib.Path('third_party/librqbit-dualstack-sockets').resolve()
-
           for target in targets:
               rel = os.path.relpath(patch_dir, target.parent)
               entry = f'librqbit-dualstack-sockets = {{ path = "{rel}" }}'
               print(f'  target: {target}')
               print(f'  entry:  {entry}')
-
               text = target.read_text()
               if entry in text:
                   print('    ✓ already present'); continue
-
               m = re.search(r'^\[patch\.crates-io\]\s*$', text, re.MULTILINE)
               if m:
                   start = m.end()
@@ -210,7 +202,6 @@ jobs:
                   if not text.endswith('\n'): text += '\n'
                   new_text = text + f'\n[patch.crates-io]\n{entry}\n'
                   print('    ✓ added new [patch.crates-io]')
-
               target.write_text(new_text)
               if entry not in target.read_text():
                   raise SystemExit(f'ERROR: patch not persisted in {target}')
@@ -235,26 +226,16 @@ jobs:
           cd native/maglev-core
 
           verify() {
-            cargo metadata --format-version 1 --no-deps 2>/dev/null >/dev/null || true
             cargo metadata --format-version 1 2>/dev/null | \
               python3 -c "
           import sys, json
-          try:
-              d = json.load(sys.stdin)
-          except Exception as e:
-              print('  metadata parse error:', e)
-              sys.exit(2)
-          found = False
+          try: d = json.load(sys.stdin)
+          except Exception as e: print('metadata parse error:', e); sys.exit(2)
           for p in d.get('packages', []):
               if 'dualstack' in p['name']:
-                  found = True
                   src = p.get('source') or 'LOCAL'
                   print(f\"  {p['name']} {p['version']} => {src}\")
-                  print(f\"  manifest_path: {p['manifest_path']}\")
-                  if src == 'LOCAL':
-                      sys.exit(0)
-          if not found:
-              print('  dualstack package not found in metadata')
+                  if src == 'LOCAL': sys.exit(0)
           sys.exit(1)
           "
           }
@@ -264,20 +245,18 @@ jobs:
           else
               echo "  ✗ NOT PATCHED — deleting Cargo.lock and retrying"
               for lock in $(find ../.. -maxdepth 4 -name Cargo.lock 2>/dev/null); do
-                  echo "    deleting $lock"
-                  rm -f "$lock"
+                  echo "    deleting $lock"; rm -f "$lock"
               done
               if verify; then
                   echo "  ✓ PATCHED (after Cargo.lock deletion)"
               else
-                  echo "  ✗ STILL NOT PATCHED ── aborting"
-                  exit 1
+                  echo "  ✗ STILL NOT PATCHED ── aborting"; exit 1
               fi
           fi
           cd ../..
 
       # ═══════════════════════════════════════════════════════════════════
-      # 3. Patch lib.rs
+      # 3. Patch lib.rs (top-level jni gate + c_api module)
       # ═══════════════════════════════════════════════════════════════════
       - name: "Step 3 — Patch lib.rs"
         shell: bash
@@ -292,6 +271,91 @@ jobs:
           if 'pub mod c_api;' not in s:
               s += '\n#[cfg(any(target_os = "ios", target_os = "macos"))]\npub mod c_api;\n'
           p.write_text(s); print('lib.rs patched')
+          PY
+
+      # ═══════════════════════════════════════════════════════════════════
+      # 3b. Gate ALL jni.rs module declarations to Android
+      # ═══════════════════════════════════════════════════════════════════
+      - name: "Step 3b — Gate ALL jni.rs module declarations to Android"
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import re, pathlib
+
+          src = pathlib.Path('native/maglev-core/src').resolve()
+          if not src.exists():
+              raise SystemExit(f'src dir missing: {src}')
+
+          jni_files = sorted(src.rglob('jni.rs'))
+          print(f'Found {len(jni_files)} jni.rs file(s):')
+          for jf in jni_files:
+              print(f'  {jf.relative_to(src.parent)}')
+
+          mod_re = re.compile(r'^(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+jni\b')
+          cfg_android_re = re.compile(r'#\[cfg.*\b(?:target_os\s*=\s*"android"|android)\b')
+
+          def gate_decl(file_path):
+              text = file_path.read_text()
+              lines = text.splitlines()
+              new_lines = []
+              changed = False
+              for i, line in enumerate(lines):
+                  if mod_re.match(line.strip()):
+                      prev = lines[i-1].strip() if i > 0 else ''
+                      if cfg_android_re.search(prev):
+                          new_lines.append(line)
+                      else:
+                          indent = line[:len(line) - len(line.lstrip())]
+                          new_lines.append(f'{indent}#[cfg(target_os = "android")]')
+                          new_lines.append(line)
+                          changed = True
+                          print(f'  gated in {file_path.relative_to(src.parent)}: {line.strip()}')
+                  else:
+                      new_lines.append(line)
+              if changed:
+                  result = '\n'.join(new_lines)
+                  if text.endswith('\n'): result += '\n'
+                  file_path.write_text(result)
+
+          for jni_file in jni_files:
+              parent = jni_file.parent
+              if parent == src:
+                  candidates = [src / 'lib.rs', src / 'main.rs']
+              else:
+                  rel = parent.relative_to(src)
+                  candidates = [src / f'{rel}.rs', parent / 'mod.rs']
+              for cand in candidates:
+                  if cand.exists():
+                      gate_decl(cand)
+
+          # Also gate android_log.rs if it exists
+          if (src / 'android_log.rs').exists():
+              alog_re = re.compile(r'^(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+android_log\b')
+              for cand in [src / 'lib.rs', src / 'main.rs']:
+                  if not cand.exists(): continue
+                  text = cand.read_text()
+                  lines = text.splitlines()
+                  new_lines = []
+                  changed = False
+                  for i, line in enumerate(lines):
+                      if alog_re.match(line.strip()):
+                          prev = lines[i-1].strip() if i > 0 else ''
+                          if cfg_android_re.search(prev):
+                              new_lines.append(line)
+                          else:
+                              indent = line[:len(line) - len(line.lstrip())]
+                              new_lines.append(f'{indent}#[cfg(target_os = "android")]')
+                              new_lines.append(line)
+                              changed = True
+                              print(f'  gated android_log in {cand.relative_to(src.parent)}')
+                      else:
+                          new_lines.append(line)
+                  if changed:
+                      result = '\n'.join(new_lines)
+                      if text.endswith('\n'): result += '\n'
+                      cand.write_text(result)
+
+          print('Step 3b complete')
           PY
 
       # ═══════════════════════════════════════════════════════════════════
