@@ -1,3 +1,9 @@
+# .github/workflows/ios-unsigned.yml
+# Maglev → iOS port + unsigned IPA builder
+#
+# Clones Kaos599/Maglev into ./maglev-src and builds an unsigned IPA.
+# Your repo only needs this YAML file.
+
 name: iOS Unsigned IPA
 
 on:
@@ -26,6 +32,9 @@ jobs:
       - name: Checkout caller repo
         uses: actions/checkout@v4
 
+      # ═══════════════════════════════════════════════════════════════════
+      # 0b. Clone Maglev
+      # ═══════════════════════════════════════════════════════════════════
       - name: "Step 0b — Clone Maglev"
         working-directory: ${{ github.workspace }}
         shell: bash
@@ -34,8 +43,14 @@ jobs:
           rm -rf maglev-src
           git clone --depth 1 --branch "$MAGLEV_REF" "$MAGLEV_REPO" maglev-src
           test -f maglev-src/package.json || { echo "package.json missing"; exit 1; }
+          echo "── maglev-src top-level ──"
           ls -la maglev-src | head -30
+          echo "── any Cargo.toml / Cargo.lock in tree ──"
+          find maglev-src -maxdepth 4 \( -name Cargo.toml -o -name Cargo.lock \) -print
 
+      # ═══════════════════════════════════════════════════════════════════
+      # 0c. Rust + iOS targets (respects repo rust-toolchain.toml)
+      # ═══════════════════════════════════════════════════════════════════
       - name: "Step 0c — Install Rust + iOS targets"
         shell: bash
         run: |
@@ -54,6 +69,9 @@ jobs:
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
           rustup target list --installed | grep apple-ios || true
 
+      # ═══════════════════════════════════════════════════════════════════
+      # 0d. Node + JS deps
+      # ═══════════════════════════════════════════════════════════════════
       - name: Setup Node 22
         uses: actions/setup-node@v4
         with:
@@ -67,6 +85,9 @@ jobs:
           elif [ -f pnpm-lock.yaml ]; then corepack enable && pnpm install --frozen-lockfile
           else npm install; fi
 
+      # ═══════════════════════════════════════════════════════════════════
+      # 1. Patch app.json for iOS
+      # ═══════════════════════════════════════════════════════════════════
       - name: "Step 1 — Patch app.json for iOS"
         shell: bash
         run: |
@@ -85,6 +106,9 @@ jobs:
           print('app.json patched')
           PY
 
+      # ═══════════════════════════════════════════════════════════════════
+      # 2. Patch Cargo.toml (add staticlib, gate jni to Android)
+      # ═══════════════════════════════════════════════════════════════════
       - name: "Step 2 — Patch Cargo.toml"
         shell: bash
         run: |
@@ -117,6 +141,8 @@ jobs:
 
       # ═══════════════════════════════════════════════════════════════════
       # 2b. Patch librqbit-dualstack-sockets for iOS
+      #     Insert into EXISTING [patch.crates-io] if present, delete
+      #     Cargo.lock if needed, then VERIFY via cargo tree.
       # ═══════════════════════════════════════════════════════════════════
       - name: "Step 2b — Patch librqbit-dualstack-sockets for iOS"
         shell: bash
@@ -125,7 +151,7 @@ jobs:
           mkdir -p third_party
           rm -rf third_party/librqbit-dualstack-sockets
 
-          echo "── Downloading librqbit-dualstack-sockets 0.7.0 ──"
+          echo "── [1/6] Download librqbit-dualstack-sockets 0.7.0 ──"
           curl -fsSL \
             https://static.crates.io/crates/librqbit-dualstack-sockets/librqbit-dualstack-sockets-0.7.0.crate \
             -o /tmp/ds.crate
@@ -133,6 +159,7 @@ jobs:
           tar -xzf /tmp/ds.crate -C /tmp/dsx
           mv /tmp/dsx/librqbit-dualstack-sockets-0.7.0 third_party/librqbit-dualstack-sockets
 
+          echo "── [2/6] Patch bind_device.rs (macos -> apple vendor) ──"
           python3 - <<'PY'
           import pathlib
           p = pathlib.Path('third_party/librqbit-dualstack-sockets/src/bind_device.rs')
@@ -147,12 +174,16 @@ jobs:
           assert 'target_vendor = "apple"' in s
           assert 'not(any(target_vendor = "apple", windows))' in s
           p.write_text(s)
-          print('bind_device.rs patched (macos -> apple vendor)')
+          print('  ✓ bind_device.rs patched')
           PY
 
+          echo "── [3/6] Insert [patch.crates-io] into Cargo.toml ──"
           python3 - <<'PY'
-          import pathlib, os
+          import pathlib, os, re
+
           crate = pathlib.Path('native/maglev-core/Cargo.toml').resolve()
+          print(f'  crate: {crate}')
+
           root = crate.parent
           workspace_root = None
           while True:
@@ -163,21 +194,84 @@ jobs:
               if root.parent == root:
                   break
               root = root.parent
+          print(f'  workspace_root: {workspace_root}')
 
-          target = workspace_root or crate
+          targets = [crate]
+          if workspace_root and workspace_root.resolve() != crate.resolve():
+              targets.append(workspace_root)
+
           patch_dir = pathlib.Path('third_party/librqbit-dualstack-sockets').resolve()
-          rel = os.path.relpath(patch_dir, target.parent)
 
-          text = target.read_text()
-          if '[patch.crates-io]' in text:
-              print(f'{target}: already has [patch.crates-io]')
-          else:
-              text += ('\n[patch.crates-io]\n'
-                       f'librqbit-dualstack-sockets = {{ path = "{rel}" }}\n')
-              target.write_text(text)
-              print(f'{target}: added [patch.crates-io] -> {rel}')
+          for target in targets:
+              rel = os.path.relpath(patch_dir, target.parent)
+              entry = f'librqbit-dualstack-sockets = {{ path = "{rel}" }}'
+              print(f'  patching {target}')
+              print(f'    entry: {entry}')
+
+              text = target.read_text()
+              if entry in text:
+                  print('    ✓ already present'); continue
+
+              m = re.search(r'^\[patch\.crates-io\]\s*$', text, re.MULTILINE)
+              if m:
+                  start = m.end()
+                  nxt = re.search(r'^\[', text[start:], re.MULTILINE)
+                  insert_at = start + nxt.start() if nxt else len(text)
+                  new_text = text[:insert_at] + entry + '\n' + text[insert_at:]
+                  print('    ✓ inserted into existing [patch.crates-io]')
+              else:
+                  if not text.endswith('\n'): text += '\n'
+                  new_text = text + f'\n[patch.crates-io]\n{entry}\n'
+                  print('    ✓ added new [patch.crates-io] section')
+
+              target.write_text(new_text)
+              if entry not in target.read_text():
+                  raise SystemExit(f'ERROR: patch not persisted in {target}')
           PY
 
+          echo "── [4/6] Show final Cargo.toml patch section ──"
+          grep -A4 '\[patch.crates-io\]' native/maglev-core/Cargo.toml || echo "(none!)"
+
+          echo "── [5/6] Force Cargo re-resolve ──"
+          cd native/maglev-core
+          set +e
+          cargo update -p librqbit-dualstack-sockets 2>&1 || true
+          set -e
+          cd ../..
+
+          echo "── [6/6] Verify patch resolution ──"
+          cd native/maglev-core
+          TREE=$(cargo tree -p librqbit-dualstack-sockets 2>&1 | head -5 || true)
+          echo "$TREE"
+
+          if echo "$TREE" | grep -q 'third_party'; then
+              echo "  ✓ PATCHED — build will use local source"
+          else
+              echo "  ✗ NOT PATCHED — deleting Cargo.lock and retrying"
+              for lock in $(find ../.. -maxdepth 4 -name Cargo.lock 2>/dev/null); do
+                  echo "    deleting $lock"
+                  rm -f "$lock"
+              done
+              TREE2=$(cargo tree -p librqbit-dualstack-sockets 2>&1 | head -5 || true)
+              echo "$TREE2"
+              if echo "$TREE2" | grep -q 'third_party'; then
+                  echo "  ✓ PATCHED (after Cargo.lock deletion)"
+              else
+                  echo "  ✗ STILL NOT PATCHED ── diagnostic:"
+                  echo "  ── [patch] section ──"
+                  grep -A4 '\[patch' Cargo.toml || echo '(none in crate)'
+                  echo "  ── resolved sources for dualstack ──"
+                  cargo metadata --format-version 1 2>/dev/null | \
+                    python3 -c "import sys,json; d=json.load(sys.stdin); [print(p['name'], '=>', p.get('source') or 'LOCAL', '|', p['manifest_path']) for p in d['packages'] if 'dualstack' in p['name']]" || true
+                  echo "  ── exit 1 ──"
+                  exit 1
+              fi
+          fi
+          cd ../..
+
+      # ═══════════════════════════════════════════════════════════════════
+      # 3. Patch lib.rs (gate jni, add c_api module)
+      # ═══════════════════════════════════════════════════════════════════
       - name: "Step 3 — Patch lib.rs"
         shell: bash
         run: |
@@ -193,6 +287,9 @@ jobs:
           p.write_text(s); print('lib.rs patched')
           PY
 
+      # ═══════════════════════════════════════════════════════════════════
+      # 4. Locate NativeCore.kt
+      # ═══════════════════════════════════════════════════════════════════
       - name: "Step 4 — Locate NativeCore.kt"
         shell: bash
         run: |
@@ -201,6 +298,9 @@ jobs:
           echo "NATIVE_CORE_KT=$P" >> "$GITHUB_ENV"
           echo "Found: $P"
 
+      # ═══════════════════════════════════════════════════════════════════
+      # 5. Generate c_api.rs + MaglevEngineModule.swift
+      # ═══════════════════════════════════════════════════════════════════
       - name: "Step 5 — Generate C ABI + Swift module"
         shell: bash
         run: |
@@ -291,6 +391,9 @@ jobs:
           JS
           node /tmp/gen.js
 
+      # ═══════════════════════════════════════════════════════════════════
+      # 6. C header + podspec + expo-module config
+      # ═══════════════════════════════════════════════════════════════════
       - name: "Step 6 — Create C header, podspec, config"
         shell: bash
         run: |
@@ -333,6 +436,9 @@ jobs:
           p.write_text(json.dumps(cfg, indent=2))
           PY
 
+      # ═══════════════════════════════════════════════════════════════════
+      # 7. Patch TS native bridge
+      # ═══════════════════════════════════════════════════════════════════
       - name: "Step 7 — Patch TS native bridge"
         shell: bash
         run: |
@@ -348,6 +454,9 @@ jobs:
           if s != before: p.write_text(s)
           PY
 
+      # ═══════════════════════════════════════════════════════════════════
+      # 8. Build Rust core for iOS
+      # ═══════════════════════════════════════════════════════════════════
       - name: "Step 8 — Build Rust core for iOS"
         shell: bash
         working-directory: maglev-src/native/maglev-core
@@ -355,12 +464,16 @@ jobs:
           set -euo pipefail
           echo "── Active toolchain ──"
           rustup show active-toolchain || true
-          echo "── [patch.crates-io] resolved? ──"
-          cargo metadata --format-version 1 --no-deps 2>/dev/null | head -c 200 || true
-          echo
+          echo "── Verify dualstack is patched ──"
+          cargo tree -p librqbit-dualstack-sockets 2>&1 | head -5 || true
+          echo "── Building for device ──"
           cargo build --release --target aarch64-apple-ios
+          echo "── Building for simulator ──"
           cargo build --release --target aarch64-apple-ios-sim
 
+      # ═══════════════════════════════════════════════════════════════════
+      # 9. Create XCFramework
+      # ═══════════════════════════════════════════════════════════════════
       - name: "Step 9 — Create XCFramework"
         shell: bash
         run: |
@@ -371,39 +484,57 @@ jobs:
             -library native/maglev-core/target/aarch64-apple-ios-sim/release/libmaglev_core.a \
             -output modules/maglev-engine/ios/MaglevCore.xcframework
 
+      # ═══════════════════════════════════════════════════════════════════
+      # 10. Expo prebuild
+      # ═══════════════════════════════════════════════════════════════════
       - name: "Step 10 — Expo prebuild iOS"
         shell: bash
         run: npx expo prebuild --platform ios --clean --no-install
 
+      # ═══════════════════════════════════════════════════════════════════
+      # 11. Pod install
+      # ═══════════════════════════════════════════════════════════════════
       - name: "Step 11 — Pod install"
         shell: bash
         working-directory: maglev-src/ios
         run: |
           set -euo pipefail
           pod install --repo-update
+          echo "── Podfile.lock (MaglevEngine) ──"
           grep -A2 -i maglev Podfile.lock || true
 
+      # ═══════════════════════════════════════════════════════════════════
+      # 12. Archive unsigned
+      # ═══════════════════════════════════════════════════════════════════
       - name: "Step 12 — Archive unsigned"
         shell: bash
         run: |
           set -euo pipefail
           WORKSPACE=$(ls ios/*.xcworkspace | head -1)
           SCHEME=$(basename "$WORKSPACE" .xcworkspace)
+          echo "Workspace: $WORKSPACE  Scheme: $SCHEME"
           xcodebuild -workspace "$WORKSPACE" -scheme "$SCHEME" -configuration Release \
             -sdk iphoneos -archivePath "$PWD/build/Maglev.xcarchive" archive \
             CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
             CODE_SIGN_ENTITLEMENTS="" CODE_SIGN_STYLE=Manual
 
+      # ═══════════════════════════════════════════════════════════════════
+      # 13. Package IPA
+      # ═══════════════════════════════════════════════════════════════════
       - name: "Step 13 — Package IPA"
         shell: bash
         run: |
           set -euo pipefail
           APP=$(find build/Maglev.xcarchive/Products/Applications -maxdepth 1 -name "*.app" | head -1)
+          echo "App: $APP"
           rm -rf build/Payload && mkdir -p build/Payload
           cp -R "$APP" build/Payload/
           cd build && zip -rq Maglev-unsigned.ipa Payload
           ls -lah Maglev-unsigned.ipa
 
+      # ═══════════════════════════════════════════════════════════════════
+      # 14. Upload IPA
+      # ═══════════════════════════════════════════════════════════════════
       - name: "Step 14 — Upload IPA"
         uses: actions/upload-artifact@v4
         with:
@@ -411,11 +542,20 @@ jobs:
           path: maglev-src/build/Maglev-unsigned.ipa
           retention-days: 30
 
+      # ═══════════════════════════════════════════════════════════════════
+      # 15. Summary
+      # ═══════════════════════════════════════════════════════════════════
       - name: "Step 15 — Summary"
         if: always()
         shell: bash
         run: |
+          echo "════════════════════════════════════════════"
+          echo " Maglev iOS build summary"
+          echo "════════════════════════════════════════════"
           echo "IPA:          $(ls -la build/Maglev-unsigned.ipa 2>/dev/null || echo 'NOT BUILT')"
           echo "c_api.rs:     $(ls -la native/maglev-core/src/c_api.rs 2>/dev/null || echo 'missing')"
           echo "patch dir:    $(ls -d third_party/librqbit-dualstack-sockets 2>/dev/null || echo 'missing')"
           echo "XCFramework:  $(ls -d modules/maglev-engine/ios/MaglevCore.xcframework 2>/dev/null || echo 'missing')"
+          echo ""
+          echo "Step 2b verification:"
+          cd native/maglev-core 2>/dev/null && cargo tree -p librqbit-dualstack-sockets 2>&1 | head -3 || true
