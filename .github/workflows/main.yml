@@ -10,7 +10,7 @@ on:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     env:
       EXPO_NO_DOCTOR: "1"
@@ -26,7 +26,6 @@ jobs:
       - name: Checkout caller repo
         uses: actions/checkout@v4
 
-      # ─── 0b. Clone Maglev ───────────────────────────────────────────────
       - name: "Step 0b — Clone Maglev"
         working-directory: ${{ github.workspace }}
         shell: bash
@@ -34,13 +33,9 @@ jobs:
           set -euo pipefail
           rm -rf maglev-src
           git clone --depth 1 --branch "$MAGLEV_REF" "$MAGLEV_REPO" maglev-src
-          echo "── maglev-src top-level ──"
+          test -f maglev-src/package.json || { echo "package.json missing"; exit 1; }
           ls -la maglev-src | head -30
-          test -f maglev-src/package.json || { echo "ERROR: package.json missing"; exit 1; }
-          echo "── Toolchain files in repo ──"
-          ls maglev-src/rust-toolchain* maglev-src/native/maglev-core/rust-toolchain* 2>/dev/null || echo "(none)"
 
-      # ─── 0c. Rust + iOS targets (repo toolchain aware) ──────────────────
       - name: "Step 0c — Install Rust + iOS targets"
         shell: bash
         run: |
@@ -50,23 +45,15 @@ jobs:
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
-
-          # rustup must be invoked from the crate root or workspace root to
-          # pick up rust-toolchain.toml. Try crate dir first, then repo root.
           if [ -f native/maglev-core/rust-toolchain.toml ] || [ -f native/maglev-core/rust-toolchain ]; then
             cd native/maglev-core
           else
             cd "$GITHUB_WORKSPACE/maglev-src"
           fi
-
-          echo "── PWD: $(pwd) ──"
-          echo "── Active toolchain ──"
           rustup show active-toolchain || true
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-          echo "── Installed iOS targets ──"
-          rustup target list --installed | grep apple-ios || echo "(none!)"
+          rustup target list --installed | grep apple-ios || true
 
-      # ─── 0d. Node + JS deps ─────────────────────────────────────────────
       - name: Setup Node 22
         uses: actions/setup-node@v4
         with:
@@ -80,7 +67,6 @@ jobs:
           elif [ -f pnpm-lock.yaml ]; then corepack enable && pnpm install --frozen-lockfile
           else npm install; fi
 
-      # ─── 1..15 — same as before ─────────────────────────────────────────
       - name: "Step 1 — Patch app.json for iOS"
         shell: bash
         run: |
@@ -127,6 +113,69 @@ jobs:
           if "target.'cfg(target_os = \"ios\")'.dependencies" not in s:
               s += '\n[target.\'cfg(target_os = "ios")\'.dependencies]\n'
           p.write_text(s); print('Cargo.toml patched')
+          PY
+
+      # ═══════════════════════════════════════════════════════════════════
+      # 2b. Patch librqbit-dualstack-sockets for iOS
+      # ═══════════════════════════════════════════════════════════════════
+      - name: "Step 2b — Patch librqbit-dualstack-sockets for iOS"
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p third_party
+          rm -rf third_party/librqbit-dualstack-sockets
+
+          echo "── Downloading librqbit-dualstack-sockets 0.7.0 ──"
+          curl -fsSL \
+            https://static.crates.io/crates/librqbit-dualstack-sockets/librqbit-dualstack-sockets-0.7.0.crate \
+            -o /tmp/ds.crate
+          mkdir -p /tmp/dsx
+          tar -xzf /tmp/ds.crate -C /tmp/dsx
+          mv /tmp/dsx/librqbit-dualstack-sockets-0.7.0 third_party/librqbit-dualstack-sockets
+
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('third_party/librqbit-dualstack-sockets/src/bind_device.rs')
+          s = p.read_text()
+          before = s
+          s = s.replace('#[cfg(target_os = "macos")]',
+                        '#[cfg(target_vendor = "apple")]')
+          s = s.replace('#[cfg(not(any(target_os = "macos", windows)))]',
+                        '#[cfg(not(any(target_vendor = "apple", windows)))]')
+          if s == before:
+              raise SystemExit('ERROR: cfg patterns not found in bind_device.rs')
+          assert 'target_vendor = "apple"' in s
+          assert 'not(any(target_vendor = "apple", windows))' in s
+          p.write_text(s)
+          print('bind_device.rs patched (macos -> apple vendor)')
+          PY
+
+          python3 - <<'PY'
+          import pathlib, os
+          crate = pathlib.Path('native/maglev-core/Cargo.toml').resolve()
+          root = crate.parent
+          workspace_root = None
+          while True:
+              cand = root / 'Cargo.toml'
+              if cand.exists() and '[workspace]' in cand.read_text():
+                  workspace_root = cand
+                  break
+              if root.parent == root:
+                  break
+              root = root.parent
+
+          target = workspace_root or crate
+          patch_dir = pathlib.Path('third_party/librqbit-dualstack-sockets').resolve()
+          rel = os.path.relpath(patch_dir, target.parent)
+
+          text = target.read_text()
+          if '[patch.crates-io]' in text:
+              print(f'{target}: already has [patch.crates-io]')
+          else:
+              text += ('\n[patch.crates-io]\n'
+                       f'librqbit-dualstack-sockets = {{ path = "{rel}" }}\n')
+              target.write_text(text)
+              print(f'{target}: added [patch.crates-io] -> {rel}')
           PY
 
       - name: "Step 3 — Patch lib.rs"
@@ -299,15 +348,16 @@ jobs:
           if s != before: p.write_text(s)
           PY
 
-      # ─── 8. Build Rust — NOTE: use explicit toolchain from rust-toolchain.toml
       - name: "Step 8 — Build Rust core for iOS"
         shell: bash
         working-directory: maglev-src/native/maglev-core
         run: |
           set -euo pipefail
-          echo "── Active toolchain (from rust-toolchain.toml) ──"
+          echo "── Active toolchain ──"
           rustup show active-toolchain || true
-          rustup target list --installed | grep apple-ios || true
+          echo "── [patch.crates-io] resolved? ──"
+          cargo metadata --format-version 1 --no-deps 2>/dev/null | head -c 200 || true
+          echo
           cargo build --release --target aarch64-apple-ios
           cargo build --release --target aarch64-apple-ios-sim
 
@@ -360,3 +410,12 @@ jobs:
           name: Maglev-unsigned-ipa
           path: maglev-src/build/Maglev-unsigned.ipa
           retention-days: 30
+
+      - name: "Step 15 — Summary"
+        if: always()
+        shell: bash
+        run: |
+          echo "IPA:          $(ls -la build/Maglev-unsigned.ipa 2>/dev/null || echo 'NOT BUILT')"
+          echo "c_api.rs:     $(ls -la native/maglev-core/src/c_api.rs 2>/dev/null || echo 'missing')"
+          echo "patch dir:    $(ls -d third_party/librqbit-dualstack-sockets 2>/dev/null || echo 'missing')"
+          echo "XCFramework:  $(ls -d modules/maglev-engine/ios/MaglevCore.xcframework 2>/dev/null || echo 'missing')"
