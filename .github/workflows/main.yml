@@ -1,4 +1,4 @@
-name: Build iOS Unsigned IPA (Full Maglev - Fixed)
+name: Build iOS Unsigned IPA (Full Maglev - Browser Fixed)
 
 on:
   workflow_dispatch:
@@ -27,53 +27,115 @@ jobs:
         run: |
           npm ci --legacy-peer-deps || npm install --legacy-peer-deps
 
-      - name: Fix all bugs (web browser, path detect, download, etc)
+      - name: Fix ALL bugs (Browser, Download, Path, etc)
         run: |
           node <<'JS'
           const fs = require('fs');
           const path = require('path');
           
           // ============================================
-          // 1. FIX WEB BROWSER - Better URL handling
+          // 1. FIX BROWSER - Complete rewrite
           // ============================================
-          const fixWebBrowser = () => {
-            const possiblePaths = [
+          const fixBrowser = () => {
+            const browserPaths = [
               'modules/web-browser/index.ts',
               'modules/web-browser/src/index.ts',
               'app/browser.tsx',
+              'app/(tabs)/browser.tsx',
               'components/WebBrowser.tsx',
+              'components/Browser.tsx',
             ];
             
-            for (const file of possiblePaths) {
+            for (const file of browserPaths) {
               if (!fs.existsSync(file)) continue;
               
               let src = fs.readFileSync(file, 'utf8');
               
-              // Fix URL validation
-              if (src.includes('Linking.openURL')) {
+              // Fix URL validation and opening
+              src = src.replace(
+                /const\s+(\w+)\s*=\s*['"]https?:\/\/['"]/g,
+                `const \$1 = 'https://'`
+              );
+              
+              // Fix Linking.openURL with error handling
+              src = src.replace(
+                /Linking\.openURL\(([^)]+)\)(?!\.catch)/g,
+                `Linking.openURL(\$1).catch((err) => { console.error('Browser error:', err); Alert.alert('Error', 'Cannot open URL'); })`
+              );
+              
+              // Fix WebView if exists
+              if (src.includes('WebView')) {
                 src = src.replace(
-                  /Linking\.openURL\(([^)]+)\)/g,
-                  `Linking.openURL(\$1).catch(err => console.error('Browser error:', err))`
+                  /<WebView\s+/g,
+                  `<WebView
+                    originWhitelist={['*']}
+                    allowsInlineMediaPlayback={true}
+                    mediaPlaybackRequiresUserAction={false}
+                    javaScriptEnabled={true}
+                    domStorageEnabled={true}
+                  `
                 );
               }
               
-              // Fix path detection
-              if (src.includes('path')) {
+              // Fix URL parse
+              if (src.includes('new URL')) {
                 src = src.replace(
-                  /const\s+path\s*=\s*([^;]+);/g,
-                  `const path = \$1 || '/';`
+                  /new\s+URL\(([^)]+)\)/g,
+                  `(() => { try { return new URL(\$1); } catch { return { href: \$1, hostname: \$1.replace(/^https?:\\/\\//, '').split('/')[0] }; } })()`
                 );
               }
               
               fs.writeFileSync(file, src);
-              console.log('Fixed web browser:', file);
+              console.log('Fixed browser:', file);
             }
           };
           
           // ============================================
-          // 2. FIX PATH DETECTION - Better file paths
+          // 2. FIX DOWNLOAD MANAGER
           // ============================================
-          const fixPathDetection = () => {
+          const fixDownload = () => {
+            const downloadPaths = [
+              'modules/download-manager/index.ts',
+              'modules/download/index.ts',
+              'utils/download.ts',
+              'hooks/useDownload.ts',
+              'services/download.ts',
+            ];
+            
+            for (const file of downloadPaths) {
+              if (!fs.existsSync(file)) continue;
+              
+              let src = fs.readFileSync(file, 'utf8');
+              
+              // Fix download path
+              src = src.replace(
+                /const\s+downloadPath\s*=\s*([^;]+);/g,
+                `const downloadPath = \$1 || require('path').join(require('os').homedir(), 'Downloads');`
+              );
+              
+              // Fix mkdir
+              src = src.replace(
+                /if\s*\(\s*!fs\.existsSync\(([^)]+)\)\s*\)\s*{\s*}/g,
+                `if (!fs.existsSync(\$1)) { fs.mkdirSync(\$1, { recursive: true }); }`
+              );
+              
+              // Fix fetch download
+              if (src.includes('fetch(')) {
+                src = src.replace(
+                  /const\s+response\s*=\s*await\s+fetch\(([^)]+)\);/g,
+                  `const response = await fetch(\$1, { headers: { 'User-Agent': 'Mozilla/5.0' } });`
+                );
+              }
+              
+              fs.writeFileSync(file, src);
+              console.log('Fixed download:', file);
+            }
+          };
+          
+          // ============================================
+          // 3. FIX PATH DETECTION
+          // ============================================
+          const fixPaths = () => {
             const walk = (dir) => {
               const files = fs.readdirSync(dir);
               for (const file of files) {
@@ -86,18 +148,18 @@ jobs:
                   let src = fs.readFileSync(fullPath, 'utf8');
                   let modified = false;
                   
-                  // Fix path.join issues
-                  if (src.includes("path.join") && !src.includes("path.join(")) {
-                    src = src.replace(/path\.join\s*\(/g, 'path.join(');
+                  // Fix undefined path checks
+                  if (src.includes('path') && src.includes('undefined')) {
+                    src = src.replace(
+                      /if\s*\(\s*(\w+)\s*===?\s*undefined\s*\)/g,
+                      `if (!\$1 || \$1 === undefined)`
+                    );
                     modified = true;
                   }
                   
-                  // Fix undefined path
-                  if (src.includes('undefined') && src.includes('path')) {
-                    src = src.replace(
-                      /const\s+(\w+)\s*=\s*undefined/g,
-                      'const $1 = null'
-                    );
+                  // Fix path.join
+                  if (src.includes('path.join') && !src.includes("require('path')")) {
+                    src = `const path = require('path');\n` + src;
                     modified = true;
                   }
                   
@@ -110,43 +172,6 @@ jobs:
             };
             
             walk('.');
-          };
-          
-          // ============================================
-          // 3. FIX DOWNLOAD - Better download handling
-          // ============================================
-          const fixDownload = () => {
-            const possiblePaths = [
-              'modules/download-manager/index.ts',
-              'modules/download/index.ts',
-              'utils/download.ts',
-              'hooks/useDownload.ts',
-            ];
-            
-            for (const file of possiblePaths) {
-              if (!fs.existsSync(file)) continue;
-              
-              let src = fs.readFileSync(file, 'utf8');
-              
-              // Fix download path
-              if (src.includes('download')) {
-                src = src.replace(
-                  /const\s+downloadPath\s*=\s*([^;]+);/g,
-                  `const downloadPath = \$1 || require('path').join(require('os').homedir(), 'Downloads');`
-                );
-              }
-              
-              // Fix file exists check
-              if (src.includes('fs.existsSync')) {
-                src = src.replace(
-                  /if\s*\(\s*!fs\.existsSync\(([^)]+)\)\s*\)/g,
-                  `if (!fs.existsSync(\$1)) { fs.mkdirSync(\$1, { recursive: true }); }`
-                );
-              }
-              
-              fs.writeFileSync(file, src);
-              console.log('Fixed download:', file);
-            }
           };
           
           // ============================================
@@ -170,7 +195,7 @@ jobs:
             }
             
             fs.writeFileSync(themePath, src);
-            console.log('Fixed theme colors');
+            console.log('Fixed theme');
           };
           
           // ============================================
@@ -196,11 +221,43 @@ jobs:
             }
             
             fs.writeFileSync(enginePath, src);
-            console.log('Fixed engine bridge');
+            console.log('Fixed engine');
           };
           
           // ============================================
-          // 6. GENERAL BUG FIXES
+          // 6. FIX APP.JSON / APP.CONFIG
+          // ============================================
+          const fixAppConfig = () => {
+            const configPaths = ['app.json', 'app.config.js', 'app.config.ts'];
+            
+            for (const file of configPaths) {
+              if (!fs.existsSync(file)) continue;
+              
+              let src = fs.readFileSync(file, 'utf8');
+              
+              // Add iOS permissions
+              if (src.includes('ios')) {
+                if (!src.includes('NSPhotoLibraryUsageDescription')) {
+                  src = src.replace(
+                    /"ios"\s*:\s*{/,
+                    `"ios": {
+                      "infoPlist": {
+                        "NSPhotoLibraryUsageDescription": "Allow access to photos",
+                        "NSCameraUsageDescription": "Allow access to camera",
+                        "NSMicrophoneUsageDescription": "Allow access to microphone",
+                        "NSAppTransportSecurity": { "NSAllowsArbitraryLoads": true }
+                      },`
+                  );
+                }
+              }
+              
+              fs.writeFileSync(file, src);
+              console.log('Fixed app config:', file);
+            }
+          };
+          
+          // ============================================
+          // 7. GENERAL FIXES
           // ============================================
           const generalFixes = () => {
             const walk = (dir) => {
@@ -215,15 +272,23 @@ jobs:
                   let src = fs.readFileSync(fullPath, 'utf8');
                   let modified = false;
                   
-                  // Fix null checks
+                  // Fix null safety
                   if (src.includes('.map(') && !src.includes('?.map(')) {
                     src = src.replace(/(\w+)\.map\(/g, '\$1?.map(');
                     modified = true;
                   }
                   
-                  // Fix async/await
-                  if (src.includes('await') && !src.includes('async')) {
-                    src = src.replace(/const\s+(\w+)\s*=\s*await/g, 'const $1 = await');
+                  if (src.includes('.filter(') && !src.includes('?.filter(')) {
+                    src = src.replace(/(\w+)\.filter\(/g, '\$1?.filter(');
+                    modified = true;
+                  }
+                  
+                  // Fix JSON.parse
+                  if (src.includes('JSON.parse')) {
+                    src = src.replace(
+                      /JSON\.parse\(([^)]+)\)(?!\.catch|\))/g,
+                      `(() => { try { return JSON.parse(\$1); } catch { return null; } })()`
+                    );
                     modified = true;
                   }
                   
@@ -239,17 +304,18 @@ jobs:
           };
           
           // Run all fixes
-          console.log('=== Starting bug fixes ===');
-          fixWebBrowser();
-          fixPathDetection();
+          console.log('=== Starting ALL fixes ===');
+          fixBrowser();
           fixDownload();
+          fixPaths();
           fixTheme();
           fixEngine();
+          fixAppConfig();
           generalFixes();
-          console.log('=== All fixes completed ===');
+          console.log('=== ALL fixes completed ===');
           JS
 
-      - name: Upload modified source (GPL-3.0)
+      - name: Upload modified source
         uses: actions/upload-artifact@v4
         with:
           name: Maglev-ios-source-fixed
