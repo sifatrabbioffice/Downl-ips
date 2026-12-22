@@ -1,291 +1,377 @@
-name: Build iOS Unsigned IPA
+name: Build iOS Unsigned IPA (Swift)
 
 on:
   workflow_dispatch:
-    inputs:
-      mode:
-        description: "downloader = real direct-link downloader, maglev-demo = original UI with fake data"
-        type: choice
-        options: [downloader, maglev-demo]
-        default: downloader
-      ref:
-        description: "Branch, tag or commit of Kaos599/Maglev"
-        type: string
-        default: main
 
 permissions:
   contents: read
 
-concurrency:
-  group: ios-ipa-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build-ipa:
-    name: Unsigned IPA
     runs-on: xcode-27
-    timeout-minutes: 60
+    timeout-minutes: 30
 
     steps:
-      - name: Download source from Kaos599/Maglev
+      - name: Download original repo (for the app icon)
         uses: actions/checkout@v7
         with:
           repository: Kaos599/Maglev
-          ref: ${{ inputs.ref }}
+          path: maglev
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-
-      - name: Show tool versions
+      - name: Write SwiftUI source
         run: |
-          xcodebuild -version
-          node -v
-          pod --version
+          mkdir -p ios
+          cat > ios/App.swift <<'SWIFT'
+          import SwiftUI
+          import UIKit
 
-      - name: Install JS dependencies
-        run: |
-          npm ci --legacy-peer-deps
+          let bg = Color(red: 0.02, green: 0.027, blue: 0.039)
+          let surface = Color(red: 0.067, green: 0.094, blue: 0.13)
+          let lime = Color(red: 0.8, green: 1, blue: 0)
 
-      - name: Add iOS direct-link downloader
-        if: ${{ inputs.mode == 'downloader' }}
-        run: |
-          cat > index.ts <<'APP'
-          import { registerRootComponent } from 'expo';
-          import React, { useEffect, useRef, useState } from 'react';
-          import { Alert, FlatList, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
-          import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
-          import { Directory, File, Paths } from 'expo-file-system';
+          enum TransferState: String, Codable { case downloading, paused, done, failed }
 
-          const folder = new Directory(Paths.document, 'Downloads');
-          const mb = (n) => (n / 1048576).toFixed(1) + ' MB';
-
-          function freeFile(link) {
-            let name = link.split(/[?#]/)[0].split('/').filter(Boolean).pop() || 'download';
-            try { name = decodeURIComponent(name); } catch {}
-            name = name.replace(/[\/\\:]/g, '_').slice(-120);
-            const dot = name.lastIndexOf('.');
-            const base = dot > 0 ? name.slice(0, dot) : name;
-            const ext = dot > 0 ? name.slice(dot) : '';
-            let file = new File(folder, name);
-            for (let i = 1; file.exists; i++) file = new File(folder, `${base} (${i})${ext}`);
-            return file;
+          struct Transfer: Identifiable, Codable {
+              var id = UUID().uuidString
+              var url: URL
+              var name: String
+              var state = TransferState.downloading
+              var done: Int64 = 0
+              var total: Int64 = 0
+              var taskID = 0
+              var resumeData: Data?
+              var error: String?
           }
 
-          function Button({ label, onPress }) {
-            return (
-              <Pressable style={s.button} onPress={onPress}>
-                <Text style={s.buttonText}>{label}</Text>
-              </Pressable>
-            );
-          }
+          let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
 
-          function App() {
-            const [link, setLink] = useState('');
-            const [job, setJob] = useState(null);
-            const [files, setFiles] = useState([]);
-            const task = useRef(null);
+          final class Store: NSObject, ObservableObject, URLSessionDownloadDelegate {
+              static let shared = Store()
+              @Published var items: [Transfer] = []
+              var backgroundDone: (() -> Void)?
+              private var session: URLSession!
 
-            const refresh = () => setFiles(folder.list().filter((f) => f instanceof File));
-
-            useEffect(() => {
-              if (!folder.exists) folder.create({ intermediates: true });
-              refresh();
-            }, []);
-
-            const finish = (file) => {
-              if (!file) return; // paused
-              task.current = null;
-              setJob(null);
-              refresh();
-            };
-
-            const fail = (error) => {
-              if (!task.current) return; // cancelled by the user
-              task.current = null;
-              setJob(null);
-              refresh();
-              Alert.alert('Download failed', String(error.message || error));
-            };
-
-            const start = () => {
-              const url = link.trim();
-              if (!/^https?:\/\//i.test(url)) return Alert.alert('Paste an http or https link');
-              if (task.current) return Alert.alert('One download at a time');
-              try {
-                const file = freeFile(url);
-                const next = File.createDownloadTask(url, file, {
-                  onProgress: ({ bytesWritten, totalBytes }) =>
-                    setJob((j) => j && { ...j, done: bytesWritten, total: totalBytes }),
-                });
-                task.current = next;
-                setJob({ name: file.name, done: 0, total: -1, paused: false });
-                next.downloadAsync().then(finish).catch(fail);
-              } catch (error) {
-                fail(error);
+              override init() {
+                  super.init()
+                  if let data = UserDefaults.standard.data(forKey: "items"),
+                     let saved = try? JSONDecoder().decode([Transfer].self, from: data) { items = saved }
+                  let config = URLSessionConfiguration.background(withIdentifier: "com.maglev.client.downloads")
+                  session = URLSession(configuration: config, delegate: self, delegateQueue: .main)
+                  session.getAllTasks { tasks in
+                      DispatchQueue.main.async {
+                          let alive = Set(tasks.map { $0.taskDescription ?? "" })
+                          for i in self.items.indices where self.items[i].state == .downloading && !alive.contains(self.items[i].id) {
+                              self.items[i].state = .paused
+                          }
+                          self.save()
+                      }
+                  }
               }
-            };
 
-            const toggle = () => {
-              if (job.paused) {
-                setJob({ ...job, paused: false });
-                task.current.resumeAsync().then(finish).catch(fail);
-              } else {
-                task.current.pause();
-                setJob({ ...job, paused: true });
+              func save() {
+                  UserDefaults.standard.set(try? JSONEncoder().encode(items), forKey: "items")
               }
-            };
 
-            const cancel = () => {
-              const current = task.current;
-              task.current = null;
-              current.cancel();
-              setJob(null);
-              refresh();
-            };
+              private func index(_ task: URLSessionTask) -> Int? {
+                  items.firstIndex { $0.id == task.taskDescription && $0.taskID == task.taskIdentifier }
+              }
 
-            return (
-              <SafeAreaProvider>
-                <SafeAreaView style={s.screen}>
-                  <Text style={s.title}>Downloader</Text>
-                  <TextInput
-                    style={s.input}
-                    value={link}
-                    onChangeText={setLink}
-                    placeholder="Paste a direct file link"
-                    placeholderTextColor="#778"
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    keyboardType="url"
-                  />
-                  <Button label="Download" onPress={start} />
-                  {job && (
-                    <View style={s.card}>
-                      <Text style={s.text}>{job.name}</Text>
-                      <Text style={s.text}>
-                        {mb(job.done)}{job.total > 0 ? ` / ${mb(job.total)}` : ''}{job.paused ? ' (paused)' : ''}
-                      </Text>
-                      <View style={s.row}>
-                        <Button label={job.paused ? 'Resume' : 'Pause'} onPress={toggle} />
-                        <Button label="Cancel" onPress={cancel} />
-                      </View>
-                    </View>
-                  )}
-                  <FlatList
-                    data={files.filter((f) => !job || f.name !== job.name)}
-                    keyExtractor={(f) => f.uri}
-                    renderItem={({ item }) => (
-                      <View style={s.card}>
-                        <Text style={s.text}>{item.name}</Text>
-                        <Text style={s.text}>{mb(item.size || 0)}</Text>
-                        <Button label="Delete" onPress={() => { item.delete(); refresh(); }} />
-                      </View>
-                    )}
-                  />
-                </SafeAreaView>
-              </SafeAreaProvider>
-            );
+              func add(_ url: URL) {
+                  let name = url.lastPathComponent.count > 1 ? url.lastPathComponent : "download"
+                  items.insert(Transfer(url: url, name: name), at: 0)
+                  start(items[0].id)
+              }
+
+              func start(_ id: String) {
+                  guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+                  let task: URLSessionDownloadTask
+                  if let data = items[i].resumeData {
+                      task = session.downloadTask(withResumeData: data)
+                  } else {
+                      var request = URLRequest(url: items[i].url)
+                      request.allowsCellularAccess = !UserDefaults.standard.bool(forKey: "wifiOnly")
+                      task = session.downloadTask(with: request)
+                  }
+                  task.taskDescription = id
+                  items[i].taskID = task.taskIdentifier
+                  items[i].state = .downloading
+                  items[i].resumeData = nil
+                  items[i].error = nil
+                  task.resume()
+                  save()
+              }
+
+              private func withTask(_ id: String, _ body: @escaping (URLSessionDownloadTask) -> Void) {
+                  session.getAllTasks { tasks in
+                      DispatchQueue.main.async {
+                          if let t = tasks.first(where: { $0.taskDescription == id }) as? URLSessionDownloadTask { body(t) }
+                      }
+                  }
+              }
+
+              func pause(_ id: String) {
+                  guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+                  items[i].state = .paused
+                  save()
+                  withTask(id) { task in
+                      task.cancel(byProducingResumeData: { data in
+                          DispatchQueue.main.async {
+                              if let j = self.items.firstIndex(where: { $0.id == id }) {
+                                  self.items[j].resumeData = data
+                                  self.save()
+                              }
+                          }
+                      })
+                  }
+              }
+
+              func remove(_ item: Transfer) {
+                  withTask(item.id) { $0.cancel() }
+                  if item.state == .done { try? FileManager.default.removeItem(at: folder.appendingPathComponent(item.name)) }
+                  items.removeAll { $0.id == item.id }
+                  save()
+              }
+
+              func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
+                              totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+                  guard let i = index(downloadTask) else { return }
+                  items[i].done = totalBytesWritten
+                  items[i].total = totalBytesExpectedToWrite
+              }
+
+              func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+                  guard let i = index(downloadTask) else { return }
+                  if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                      items[i].state = .failed
+                      items[i].error = "Server error \(http.statusCode)"
+                      save()
+                      return
+                  }
+                  let suggested = (downloadTask.response?.suggestedFilename ?? items[i].name) as NSString
+                  var name = suggested.lastPathComponent
+                  var n = 1
+                  while FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path) {
+                      name = "\(n)-\(suggested.lastPathComponent)"
+                      n += 1
+                  }
+                  do {
+                      try FileManager.default.moveItem(at: location, to: folder.appendingPathComponent(name))
+                      items[i].name = name
+                      items[i].state = .done
+                  } catch {
+                      items[i].state = .failed
+                      items[i].error = error.localizedDescription
+                  }
+                  save()
+              }
+
+              func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+                  guard let error = error as NSError?, let i = index(task), items[i].state == .downloading else { return }
+                  items[i].resumeData = error.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+                  items[i].state = .failed
+                  items[i].error = error.localizedDescription
+                  save()
+              }
+
+              func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+                  backgroundDone?()
+                  backgroundDone = nil
+              }
           }
 
-          const s = StyleSheet.create({
-            screen: { flex: 1, backgroundColor: '#05070A', paddingHorizontal: 16 },
-            title: { color: '#fff', fontSize: 28, fontWeight: '700', marginVertical: 12 },
-            input: { borderWidth: 1, borderColor: '#345', borderRadius: 10, padding: 12, color: '#fff' },
-            button: { backgroundColor: '#00BFD8', borderRadius: 10, padding: 12, marginTop: 8, alignItems: 'center' },
-            buttonText: { color: '#05070A', fontWeight: '700' },
-            card: { backgroundColor: '#111821', borderRadius: 10, padding: 12, marginTop: 10 },
-            text: { color: '#fff' },
-            row: { flexDirection: 'row', gap: 10 },
-          });
+          final class AppDelegate: NSObject, UIApplicationDelegate {
+              func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
+                               completionHandler: @escaping () -> Void) {
+                  Store.shared.backgroundDone = completionHandler
+              }
+          }
 
-          registerRootComponent(App);
-          APP
-          node <<'JS'
-          const fs = require('fs');
-          const config = JSON.parse(fs.readFileSync('app.json', 'utf8'));
-          config.expo.ios.infoPlist = {
-            ...config.expo.ios.infoPlist,
-            UIFileSharingEnabled: true,
-            LSSupportsOpeningDocumentsInPlace: true,
-            NSAppTransportSecurity: { NSAllowsArbitraryLoads: true },
-          };
-          fs.writeFileSync('app.json', JSON.stringify(config, null, 2));
-          JS
+          @main
+          struct MaglevApp: App {
+              @UIApplicationDelegateAdaptor(AppDelegate.self) var delegate
+              var body: some Scene {
+                  WindowGroup {
+                      TabView {
+                          TransfersView().tabItem { Label("Transfers", systemImage: "arrow.down.square") }
+                          SettingsView().tabItem { Label("Settings", systemImage: "gearshape") }
+                      }
+                      .tint(lime)
+                      .preferredColorScheme(.dark)
+                      .environmentObject(Store.shared)
+                  }
+              }
+          }
 
-      - name: Enable Maglev UI demo (fake data)
-        if: ${{ inputs.mode == 'maglev-demo' }}
+          struct TransfersView: View {
+              @EnvironmentObject var store: Store
+              @State private var filter: TransferState?
+              @State private var adding = false
+              @State private var link = ""
+              @State private var invalid = false
+
+              var shown: [Transfer] { store.items.filter { filter == nil || $0.state == filter } }
+
+              var body: some View {
+                  VStack(alignment: .leading, spacing: 12) {
+                      Text("MAGLEV").font(.system(.title2, design: .monospaced).bold()).padding(.horizontal)
+                      ScrollView(.horizontal, showsIndicators: false) {
+                          HStack {
+                              chip("All", nil)
+                              chip("Downloading", .downloading)
+                              chip("Paused", .paused)
+                              chip("Done", .done)
+                              chip("Failed", .failed)
+                          }.padding(.horizontal)
+                      }
+                      if shown.isEmpty {
+                          VStack(spacing: 8) {
+                              Text("Nothing downloading").font(.headline)
+                              Text("Paste a direct file link with the + button.").foregroundColor(.gray)
+                          }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                      } else {
+                          ScrollView {
+                              LazyVStack(spacing: 10) { ForEach(shown) { Card(item: $0) } }.padding(.horizontal)
+                          }
+                      }
+                  }
+                  .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                  .background(bg.ignoresSafeArea())
+                  .overlay(alignment: .bottomTrailing) {
+                      Button {
+                          link = UIPasteboard.general.string ?? ""
+                          adding = true
+                      } label: {
+                          Image(systemName: "plus").font(.title.bold()).foregroundColor(.black)
+                              .frame(width: 58, height: 58).background(lime).cornerRadius(16)
+                      }.padding(20)
+                  }
+                  .alert("Add link", isPresented: $adding) {
+                      TextField("https://", text: $link).textInputAutocapitalization(.never).autocorrectionDisabled()
+                      Button("Download") {
+                          let text = link.trimmingCharacters(in: .whitespacesAndNewlines)
+                          if let url = URL(string: text), ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+                              store.add(url)
+                          } else {
+                              invalid = true
+                          }
+                      }
+                      Button("Cancel", role: .cancel) {}
+                  }
+                  .alert("That is not a web link", isPresented: $invalid) { Button("OK") {} }
+              }
+
+              func chip(_ title: String, _ value: TransferState?) -> some View {
+                  Button(title) { filter = value }
+                      .font(.subheadline.bold())
+                      .padding(.horizontal, 14).padding(.vertical, 8)
+                      .background(filter == value ? lime : surface)
+                      .foregroundColor(filter == value ? .black : .white)
+                      .cornerRadius(10)
+              }
+          }
+
+          struct Card: View {
+              @EnvironmentObject var store: Store
+              let item: Transfer
+
+              func size(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
+
+              var body: some View {
+                  VStack(alignment: .leading, spacing: 8) {
+                      Text(item.name).font(.system(.subheadline, design: .monospaced)).lineLimit(2)
+                      if item.state != .done && item.total > 0 {
+                          ProgressView(value: min(Double(item.done) / Double(item.total), 1)).tint(lime)
+                      }
+                      Text(item.error ?? "\(item.state.rawValue.capitalized) · \(size(item.done))")
+                          .font(.caption).foregroundColor(item.state == .failed ? .red : .gray)
+                      HStack(spacing: 24) {
+                          if item.state == .downloading { Button("Pause") { store.pause(item.id) } }
+                          if item.state == .paused { Button("Resume") { store.start(item.id) } }
+                          if item.state == .failed { Button("Retry") { store.start(item.id) } }
+                          if item.state == .done { ShareLink("Open / Share", item: folder.appendingPathComponent(item.name)) }
+                          Spacer()
+                          Button("Delete", role: .destructive) { store.remove(item) }
+                      }.font(.subheadline)
+                  }
+                  .padding().background(surface).cornerRadius(14)
+              }
+          }
+
+          struct SettingsView: View {
+              @EnvironmentObject var store: Store
+              @AppStorage("wifiOnly") private var wifiOnly = false
+
+              var body: some View {
+                  NavigationStack {
+                      Form {
+                          Toggle("Wi-Fi only (new downloads)", isOn: $wifiOnly)
+                          Button("Clear finished from list") {
+                              store.items.removeAll { $0.state == .done }
+                              store.save()
+                          }
+                          Text("Files are in the Files app: On My iPhone > Maglev").foregroundColor(.gray)
+                      }
+                      .navigationTitle("Settings")
+                  }
+              }
+          }
+          SWIFT
+          cat > ios/project.yml <<'PROJECT'
+          name: Maglev
+          options:
+            bundleIdPrefix: com.maglev
+          targets:
+            Maglev:
+              type: application
+              platform: iOS
+              deploymentTarget: "16.4"
+              sources: [App.swift, Assets.xcassets]
+              info:
+                path: Info.plist
+                properties:
+                  CFBundleDisplayName: Maglev
+                  UILaunchScreen: {}
+                  UIFileSharingEnabled: true
+                  LSSupportsOpeningDocumentsInPlace: true
+                  NSAppTransportSecurity:
+                    NSAllowsArbitraryLoads: true
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.maglev.client
+                  SWIFT_VERSION: "5.0"
+                  TARGETED_DEVICE_FAMILY: "1"
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+          PROJECT
+
+      - name: Prepare app icon
         run: |
-          node <<'JS'
-          const fs = require('fs');
-          const file = 'modules/maglev-engine/src/MaglevNativeBridge.ts';
-          let src = fs.readFileSync(file, 'utf8');
-          const swap = (from, to) => {
-            if (!src.includes(from)) throw new Error('Line not found: ' + from);
-            src = src.replace(from, to);
-          };
-          swap(
-            "const SIMULATOR_ALLOWED = __DEV__ || Platform.OS === 'web';",
-            "const SIMULATOR_ALLOWED = __DEV__ || Platform.OS === 'web' || Platform.OS === 'ios';"
-          );
-          swap(
-            "if (__DEV__ || process.env.EXPO_OS === 'web') {",
-            "if (__DEV__ || process.env.EXPO_OS === 'web' || process.env.EXPO_OS === 'ios') {"
-          );
-          fs.writeFileSync(file, src);
-          JS
+          SET=ios/Assets.xcassets/AppIcon.appiconset
+          mkdir -p "$SET"
+          sips -z 1024 1024 maglev/assets/icon.png --out "$SET/icon.png"
+          echo '{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' > "$SET/Contents.json"
 
-      - name: Generate iOS project
-        env:
-          CI: "1"
+      - name: Generate Xcode project
         run: |
-          npx expo prebuild --platform ios --clean --no-install
+          brew install xcodegen
+          cd ios
+          xcodegen generate
 
-      - name: Install CocoaPods
+      - name: Build without signing
         run: |
           cd ios
-          pod install
-
-      - name: Build app without signing
-        run: |
-          cd ios
-          WORKSPACE=$(ls -d *.xcworkspace | head -n 1)
-          SCHEME="${WORKSPACE%.xcworkspace}"
-          set -o pipefail
-          xcodebuild \
-            -workspace "$WORKSPACE" \
-            -scheme "$SCHEME" \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
+          xcodebuild -project Maglev.xcodeproj -scheme Maglev -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO build
 
       - name: Package IPA
         run: |
-          cd ios
-          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
-          test -n "$APP" || { echo "::error::.app not found"; exit 1; }
-          mkdir -p "$RUNNER_TEMP/ipa/Payload"
-          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
-          cd "$RUNNER_TEMP/ipa"
-          zip -qry "$RUNNER_TEMP/Maglev-unsigned.ipa" Payload
-          ls -lh "$RUNNER_TEMP/Maglev-unsigned.ipa"
+          mkdir Payload
+          cp -R ios/build/Build/Products/Release-iphoneos/Maglev.app Payload/
+          zip -qry Maglev-unsigned.ipa Payload
 
       - name: Upload IPA
         uses: actions/upload-artifact@v7
         with:
           name: Maglev-unsigned-ipa
-          path: ${{ runner.temp }}/Maglev-unsigned.ipa
+          path: Maglev-unsigned.ipa
           if-no-files-found: error
-
-      - name: Upload build log on failure
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: xcodebuild-log
-          path: ${{ runner.temp }}/xcodebuild.log
-          if-no-files-found: ignore
