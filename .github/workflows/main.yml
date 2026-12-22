@@ -1,10 +1,8 @@
-# .github/workflows/ios-unsigned.yml
 name: iOS Unsigned IPA
 
 on:
   workflow_dispatch:
   push:
-    branches: ['**']
 
 jobs:
   build:
@@ -15,42 +13,30 @@ jobs:
       EXPO_NO_DOCTOR: "1"
       EXPO_NO_TELEMETRY: "1"
       MAGLEV_REPO: "https://github.com/Kaos599/Maglev.git"
-      MAGLEV_REF:  "main"
+      MAGLEV_REF: "main"
 
     steps:
-      - name: "0a — Checkout caller repo"
+      - name: "0a Checkout"
         uses: actions/checkout@v4
 
-      # ═══════════════════════════════════════════════════════════════════
-      # 0b. Clone Maglev into ./maglev-src
-      # ═══════════════════════════════════════════════════════════════════
-      - name: "0b — Clone Maglev"
+      - name: "0b Clone Maglev"
         working-directory: ${{ github.workspace }}
         shell: bash
         run: |
           set -euo pipefail
-          echo "── workspace: $(pwd) ──"
-          ls -la
           rm -rf maglev-src
           git clone --depth 1 --branch "$MAGLEV_REF" "$MAGLEV_REPO" maglev-src
-          test -f maglev-src/package.json || { echo "no package.json in Maglev"; exit 1; }
-          echo "── maglev-src cloned ──"
+          test -f maglev-src/package.json || { echo "no package.json"; exit 1; }
           ls maglev-src | head -20
 
-      # ═══════════════════════════════════════════════════════════════════
-      # 1. Node — AFTER clone so cache-dependency-path resolves
-      # ═══════════════════════════════════════════════════════════════════
-      - name: "1 — Setup Node 22"
+      - name: "1 Setup Node 22"
         uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: maglev-src/package-lock.json
 
-      # ═══════════════════════════════════════════════════════════════════
-      # 2. Caches
-      # ═══════════════════════════════════════════════════════════════════
-      - name: "2a — Cache Rust"
+      - name: "2a Cache Rust"
         uses: actions/cache@v4
         with:
           path: |
@@ -60,7 +46,7 @@ jobs:
           key: rust-ios-${{ runner.os }}-${{ hashFiles('maglev-src/native/maglev-core/Cargo.lock') }}
           restore-keys: rust-ios-${{ runner.os }}-
 
-      - name: "2b — Cache CocoaPods"
+      - name: "2b Cache CocoaPods"
         uses: actions/cache@v4
         with:
           path: |
@@ -69,10 +55,7 @@ jobs:
           key: pods-${{ runner.os }}-${{ hashFiles('maglev-src/package.json') }}
           restore-keys: pods-${{ runner.os }}-
 
-      # ═══════════════════════════════════════════════════════════════════
-      # 3. Rust toolchain + iOS device target (no simulator — saves ~12 min)
-      # ═══════════════════════════════════════════════════════════════════
-      - name: "3 — Install Rust + iOS target"
+      - name: "3 Rust + iOS target"
         working-directory: maglev-src
         shell: bash
         run: |
@@ -83,15 +66,11 @@ jobs:
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
           cd native/maglev-core
-          echo "── toolchain ──"
           rustup show active-toolchain || true
           rustup target add aarch64-apple-ios
           rustup target list --installed | grep apple-ios
 
-      # ═══════════════════════════════════════════════════════════════════
-      # 4. JS dependencies
-      # ═══════════════════════════════════════════════════════════════════
-      - name: "4 — Install JS dependencies"
+      - name: "4 JS deps"
         working-directory: maglev-src
         shell: bash
         run: |
@@ -106,22 +85,20 @@ jobs:
             npm install --prefer-offline --no-audit --no-fund
           fi
 
-      # ═══════════════════════════════════════════════════════════════════
-      # 5. Patch app.json + Cargo.toml
-      # ═══════════════════════════════════════════════════════════════════
-      - name: "5 — Patch app.json + Cargo.toml"
+      - name: "5 Patch app.json and Cargo.toml"
         working-directory: maglev-src
         shell: bash
         run: |
           python3 - <<'PY'
           import json, re, pathlib
 
-          # app.json
           p = pathlib.Path('app.json')
           if p.exists():
-              try: cfg = json.loads(p.read_text())
+              try:
+                  cfg = json.loads(p.read_text())
               except Exception as e:
-                  print(f'app.json unparseable: {e}'); cfg = None
+                  print(f'app.json unparseable: {e}')
+                  cfg = None
               if cfg:
                   ios = cfg.setdefault('expo', {}).setdefault('ios', {})
                   ios.setdefault('bundleIdentifier', 'com.maglev.client')
@@ -130,25 +107,33 @@ jobs:
                   p.write_text(json.dumps(cfg, indent=2))
                   print('app.json patched')
 
-          # Cargo.toml
           p = pathlib.Path('native/maglev-core/Cargo.toml')
-          if not p.exists(): raise SystemExit(f'Missing: {p}')
+          if not p.exists():
+              raise SystemExit(f'Missing: {p}')
           s = p.read_text()
+
           m = re.search(r'crate-type\s*=\s*\[([^\]]*)\]', s)
           if m:
               types = re.findall(r'"([^"]+)"', m.group(1))
-              if 'staticlib' not in types: types.append('staticlib')
+              if 'staticlib' not in types:
+                  types.append('staticlib')
               s = s[:m.start()] + 'crate-type = [' + ', '.join(f'"{t}"' for t in types) + ']' + s[m.end():]
           else:
               s = '[lib]\nname = "maglev_core"\ncrate-type = ["cdylib", "staticlib", "rlib"]\n\n' + s
 
-          lines = s.splitlines(); out, jni_lines, in_deps = [], [], False
+          lines = s.splitlines()
+          out, jni_lines, in_deps = [], [], False
           for line in lines:
               st = line.strip()
-              if st == '[dependencies]': in_deps = True; out.append(line); continue
-              if in_deps and st.startswith('[') and st.endswith(']'): in_deps = False
+              if st == '[dependencies]':
+                  in_deps = True
+                  out.append(line)
+                  continue
+              if in_deps and st.startswith('[') and st.endswith(']'):
+                  in_deps = False
               if in_deps and re.match(r'^\s*jni\s*=', line):
-                  jni_lines.append(line); continue
+                  jni_lines.append(line)
+                  continue
               out.append(line)
           s = '\n'.join(out)
 
@@ -161,10 +146,7 @@ jobs:
           print('Cargo.toml patched')
           PY
 
-      # ═══════════════════════════════════════════════════════════════════
-      # 6. Patch librqbit-dualstack-sockets for iOS
-      # ═══════════════════════════════════════════════════════════════════
-      - name: "6 — Patch librqbit-dualstack-sockets"
+      - name: "6 Patch librqbit-dualstack-sockets"
         working-directory: maglev-src
         shell: bash
         run: |
@@ -186,19 +168,24 @@ jobs:
           s = s.replace('#[cfg(target_os = "macos")]', '#[cfg(target_vendor = "apple")]')
           s = s.replace('#[cfg(not(any(target_os = "macos", windows)))]',
                         '#[cfg(not(any(target_vendor = "apple", windows)))]')
-          if s == before: raise SystemExit('ERROR: bind_device.rs pattern mismatch')
-          p.write_text(s); print('bind_device.rs patched')
+          if s == before:
+              raise SystemExit('ERROR: bind_device.rs pattern mismatch')
+          p.write_text(s)
+          print('bind_device.rs patched')
           PY
 
           python3 - <<'PY'
           import pathlib, os, re
           crate = pathlib.Path('native/maglev-core/Cargo.toml').resolve()
-          root = crate.parent; workspace_root = None
+          root = crate.parent
+          workspace_root = None
           while True:
               cand = root / 'Cargo.toml'
               if cand.exists() and '[workspace]' in cand.read_text():
-                  workspace_root = cand; break
-              if root.parent == root: break
+                  workspace_root = cand
+                  break
+              if root.parent == root:
+                  break
               root = root.parent
           targets = [crate]
           if workspace_root and workspace_root.resolve() != crate.resolve():
@@ -208,7 +195,8 @@ jobs:
               rel = os.path.relpath(patch_dir, target.parent)
               entry = f'librqbit-dualstack-sockets = {{ path = "{rel}" }}'
               text = target.read_text()
-              if entry in text: continue
+              if entry in text:
+                  continue
               m = re.search(r'^\[patch\.crates-io\]\s*$', text, re.MULTILINE)
               if m:
                   start = m.end()
@@ -216,7 +204,8 @@ jobs:
                   insert_at = start + nxt.start() if nxt else len(text)
                   new_text = text[:insert_at] + entry + '\n' + text[insert_at:]
               else:
-                  if not text.endswith('\n'): text += '\n'
+                  if not text.endswith('\n'):
+                      text += '\n'
                   new_text = text + f'\n[patch.crates-io]\n{entry}\n'
               target.write_text(new_text)
               print(f'  {target}: patch added')
@@ -230,34 +219,40 @@ jobs:
           VERIFY=$(cargo metadata --format-version 1 2>/dev/null | \
             python3 -c "
           import sys, json
-          try: d = json.load(sys.stdin)
-          except: print('PARSE_ERROR'); sys.exit(2)
+          try:
+              d = json.load(sys.stdin)
+          except:
+              print('PARSE_ERROR')
+              sys.exit(2)
           for p in d.get('packages', []):
               if 'dualstack' in p['name']:
-                  print(p.get('source') or 'LOCAL'); sys.exit(0)
-          print('NOT_FOUND'); sys.exit(1)
+                  print(p.get('source') or 'LOCAL')
+                  sys.exit(0)
+          print('NOT_FOUND')
+          sys.exit(1)
           " || true)
-          echo "  resolved source: $VERIFY"
+          echo "resolved source: $VERIFY"
 
           if [ "$VERIFY" != "LOCAL" ]; then
             find ../.. -maxdepth 4 -name Cargo.lock -delete 2>/dev/null || true
             VERIFY=$(cargo metadata --format-version 1 2>/dev/null | \
               python3 -c "
           import sys, json
-          try: d = json.load(sys.stdin)
-          except: print('PARSE_ERROR'); sys.exit(2)
+          try:
+              d = json.load(sys.stdin)
+          except:
+              print('PARSE_ERROR')
+              sys.exit(2)
           for p in d.get('packages', []):
               if 'dualstack' in p['name']:
-                  print(p.get('source') or 'LOCAL'); sys.exit(0)
+                  print(p.get('source') or 'LOCAL')
+                  sys.exit(0)
           " || true)
           fi
           [ "$VERIFY" = "LOCAL" ] || { echo "FAIL: source=$VERIFY"; exit 1; }
-          echo "  ✓ PATCHED"
+          echo "PATCHED"
 
-      # ═══════════════════════════════════════════════════════════════════
-      # 7. Gate Android-only modules to Android
-      # ═══════════════════════════════════════════════════════════════════
-      - name: "7 — Gate Android-only modules"
+      - name: "7 Gate Android-only modules"
         working-directory: maglev-src
         shell: bash
         run: |
@@ -265,7 +260,8 @@ jobs:
           import re, pathlib
           src = pathlib.Path('native/maglev-core/src').resolve()
           lib = src / 'lib.rs'
-          if not lib.exists(): raise SystemExit(f'Missing: {lib}')
+          if not lib.exists():
+              raise SystemExit(f'Missing: {lib}')
           s = lib.read_text()
           if 'pub mod jni;' in s and '#[cfg(target_os = "android")]\npub mod jni;' not in s:
               s = s.replace('pub mod jni;', '#[cfg(target_os = "android")]\npub mod jni;')
@@ -278,8 +274,10 @@ jobs:
           cfg_android_re = re.compile(r'#\[cfg.*\b(?:target_os\s*=\s*"android"|android)\b')
 
           def gate(fp, pattern):
-              text = fp.read_text(); lines = text.splitlines()
-              new_lines = []; changed = False
+              text = fp.read_text()
+              lines = text.splitlines()
+              new_lines = []
+              changed = False
               for i, line in enumerate(lines):
                   if pattern.match(line.strip()):
                       prev = lines[i-1].strip() if i > 0 else ''
@@ -295,28 +293,31 @@ jobs:
                       new_lines.append(line)
               if changed:
                   r = '\n'.join(new_lines)
-                  if text.endswith('\n'): r += '\n'
+                  if text.endswith('\n'):
+                      r += '\n'
                   fp.write_text(r)
 
           for jf in sorted(src.rglob('jni.rs')):
               parent = jf.parent
-              cands = ([src / 'lib.rs', src / 'main.rs'] if parent == src
-                       else [src / f'{parent.relative_to(src)}.rs', parent / 'mod.rs'])
+              if parent == src:
+                  cands = [src / 'lib.rs', src / 'main.rs']
+              else:
+                  rel = parent.relative_to(src)
+                  cands = [src / f'{rel}.rs', parent / 'mod.rs']
               for c in cands:
-                  if c.exists(): gate(c, mod_re)
+                  if c.exists():
+                      gate(c, mod_re)
               print(f'  processed {jf.relative_to(src.parent)}')
 
           if (src / 'android_log.rs').exists():
               alog_re = re.compile(r'^(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+android_log\b')
               for c in [src / 'lib.rs', src / 'main.rs']:
-                  if c.exists(): gate(c, alog_re)
-          print('Step 7 complete')
+                  if c.exists():
+                      gate(c, alog_re)
+          print('gated')
           PY
 
-      # ═══════════════════════════════════════════════════════════════════
-      # 8. Generate C ABI + Swift module from NativeCore.kt
-      # ═══════════════════════════════════════════════════════════════════
-      - name: "8 — Generate C ABI + Swift module"
+      - name: "8 Generate C ABI and Swift module"
         working-directory: maglev-src
         shell: bash
         run: |
@@ -331,90 +332,130 @@ jobs:
           const fs = require('fs');
           const kt = fs.readFileSync(process.env.NATIVE_CORE_KT, 'utf8');
           const re = /external\s+fun\s+(\w+)\s*\(([^)]*)\)\s*:\s*([\w<>?,\s]+)/g;
-          const fns = []; let m;
+          const fns = [];
+          let m;
           while ((m = re.exec(kt)) !== null) {
-            const name = m[1], paramsRaw = m[2].trim(), ret = m[3].trim();
+            const name = m[1];
+            const paramsRaw = m[2].trim();
+            const ret = m[3].trim();
             const params = [];
             if (paramsRaw) {
-              const parts = []; let depth = 0, cur = '';
+              const parts = [];
+              let depth = 0, cur = '';
               for (const ch of paramsRaw) {
-                if (ch === '<') depth++; if (ch === '>') depth--;
-                if (ch === ',' && depth === 0) { parts.push(cur); cur = ''; } else cur += ch;
+                if (ch === '<') depth++;
+                if (ch === '>') depth--;
+                if (ch === ',' && depth === 0) { parts.push(cur); cur = ''; }
+                else cur += ch;
               }
               if (cur.trim()) parts.push(cur);
               for (const p of parts) {
-                const idx = p.indexOf(':'); if (idx < 0) continue;
+                const idx = p.indexOf(':');
+                if (idx < 0) continue;
                 params.push({ name: p.slice(0, idx).trim(), type: p.slice(idx + 1).trim() });
               }
             }
             fns.push({ name, params, ret });
           }
-          console.log(`Found ${fns.length} NativeCore methods`);
+          console.log('Found ' + fns.length + ' NativeCore methods');
 
           let rust = [
-            'use std::ffi::{CStr, CString};','use std::os::raw::c_char;','',
-            '#[no_mangle]','pub extern "C" fn maglev_free_string(s: *mut c_char) {',
-            '    if !s.is_null() { unsafe { let _ = CString::from_raw(s); } }','}','',
-            '#[no_mangle]','pub extern "C" fn maglev_dispatch(',
-            '    method: *const c_char,','    args_json: *const c_char,',') -> *mut c_char {',
+            'use std::ffi::{CStr, CString};',
+            'use std::os::raw::c_char;',
+            '',
+            '#[no_mangle]',
+            'pub extern "C" fn maglev_free_string(s: *mut c_char) {',
+            '    if !s.is_null() { unsafe { let _ = CString::from_raw(s); } }',
+            '}',
+            '',
+            '#[no_mangle]',
+            'pub extern "C" fn maglev_dispatch(',
+            '    method: *const c_char,',
+            '    args_json: *const c_char,',
+            ') -> *mut c_char {',
             '    let method_s = unsafe { CStr::from_ptr(method) }.to_str().unwrap_or("");',
-            '    let _args   = unsafe { CStr::from_ptr(args_json) }.to_str().unwrap_or("{}");',
-            '    let result: String = match method_s {',
+            '    let _args = unsafe { CStr::from_ptr(args_json) }.to_str().unwrap_or("{}");',
+            '    let result: String = match method_s {'
           ];
-          for (const fn of fns)
-            rust.push(`        "${fn.name}" => r#"{"ok":false,"code":"NOT_IMPLEMENTED","method":"${fn.name}"}"#.to_string(),`);
-          rust.push('        _ => r#"{"ok":false,"code":"UNKNOWN_METHOD"}"#.to_string(),','    };',
-            '    CString::new(result).unwrap_or_else(|_| CString::new(r#"{"ok":false,"code":"CSTRING_ERROR"}"#).unwrap()).into_raw()','}');
+          for (const fn of fns) {
+            rust.push('        "' + fn.name + '" => r#"{"ok":false,"code":"NOT_IMPLEMENTED","method":"' + fn.name + '"}"#.to_string(),');
+          }
+          rust.push('        _ => r#"{"ok":false,"code":"UNKNOWN_METHOD"}"#.to_string(),');
+          rust.push('    };');
+          rust.push('    CString::new(result).unwrap_or_else(|_| CString::new(r#"{"ok":false,"code":"CSTRING_ERROR"}"#).unwrap()).into_raw()');
+          rust.push('}');
           fs.writeFileSync('native/maglev-core/src/c_api.rs', rust.join('\n'));
           console.log('Wrote c_api.rs');
 
-          const swiftType = (kt) => { const t = kt.replace(/\?$/, '');
-            switch (t) { case 'String': return 'String'; case 'Long': return 'Int64';
-              case 'Int': return 'Int'; case 'Boolean': return 'Bool';
-              case 'ByteArray': return '[UInt8]'; case 'LongArray': return '[Int64]';
-              default: return 'Any'; } };
-          let sw = ['import ExpoModulesCore','','@_silgen_name("maglev_dispatch")',
+          function swiftType(kt) {
+            const t = kt.replace(/\?$/, '');
+            if (t === 'String') return 'String';
+            if (t === 'Long') return 'Int64';
+            if (t === 'Int') return 'Int';
+            if (t === 'Boolean') return 'Bool';
+            if (t === 'ByteArray') return '[UInt8]';
+            if (t === 'LongArray') return '[Int64]';
+            return 'Any';
+          }
+
+          let sw = [
+            'import ExpoModulesCore',
+            '',
+            '@_silgen_name("maglev_dispatch")',
             'private func c_maglev_dispatch(_ method: UnsafePointer<CChar>,',
-            '                               _ args: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?','',
+            '                               _ args: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?',
+            '',
             '@_silgen_name("maglev_free_string")',
-            'private func c_maglev_free_string(_ s: UnsafeMutablePointer<CChar>?)','',
-            'public class MaglevEngineModule: Module {','  public func definition() -> ModuleDefinition {',
-            '    Name("MaglevEngine")','',
+            'private func c_maglev_free_string(_ s: UnsafeMutablePointer<CChar>?)',
+            '',
+            'public class MaglevEngineModule: Module {',
+            '  public func definition() -> ModuleDefinition {',
+            '    Name("MaglevEngine")',
+            '',
             '    Events("onTelemetry","onTorrentCompleted","onNotificationAction",',
             '           "onStorageStatus","onUpdateProgress","onUpdateResult",',
-            '           "onBlocksChanged","onNetworkChanged","onFilterStatus","onWebViewChanged")',''];
+            '           "onBlocksChanged","onNetworkChanged","onFilterStatus","onWebViewChanged")',
+            ''
+          ];
           for (const fn of fns) {
             const jsName = fn.name.replace(/^native/, '');
-            const swiftParams = fn.params.map(p => `${p.name}: ${swiftType(p.type)}`).join(', ');
+            const swiftParams = fn.params.map(p => p.name + ': ' + swiftType(p.type)).join(', ');
             const paramList = swiftParams ? swiftParams + ', ' : '';
-            const argDict = fn.params.map(p => `"${p.name}": ${p.name}`).join(', ');
-            sw.push(`    AsyncFunction("${jsName}") { (${paramList}promise: Promise) in`);
-            sw.push(`      DispatchQueue.global(qos: .userInitiated).async {`);
-            sw.push(`        promise.resolve(self.callNative("${fn.name}", [${argDict}]))`);
-            sw.push(`      }`); sw.push(`    }`); sw.push('');
+            const argDict = fn.params.map(p => '"' + p.name + '": ' + p.name).join(', ');
+            sw.push('    AsyncFunction("' + jsName + '") { (' + paramList + 'promise: Promise) in');
+            sw.push('      DispatchQueue.global(qos: .userInitiated).async {');
+            sw.push('        promise.resolve(self.callNative("' + fn.name + '", [' + argDict + ']))');
+            sw.push('      }');
+            sw.push('    }');
+            sw.push('');
           }
-          sw.push('  }','','  private func callNative(_ method: String, _ args: [String: Any]) -> Any {',
-            '    let argsData = (try? JSONSerialization.data(withJSONObject: args)) ?? Data("{}".utf8)',
-            '    let argsJson = String(data: argsData, encoding: .utf8) ?? "{}"',
-            '    guard let methodC = method.cString(using: .utf8),',
-            '          let argsC   = argsJson.cString(using: .utf8) else {',
-            '      return ["ok": false, "code": "CSTRING"]','    }',
-            '    guard let ptr = c_maglev_dispatch(methodC, argsC) else {',
-            '      return ["ok": false, "code": "NULL_PTR"]','    }',
-            '    defer { c_maglev_free_string(ptr) }',
-            '    let s = String(cString: ptr)',
-            '    guard let data = s.data(using: .utf8),',
-            '          let obj = try? JSONSerialization.jsonObject(with: data) else {',
-            '      return ["ok": true, "raw": s]','    }','    return obj','  }','}');
+          sw.push('  }');
+          sw.push('');
+          sw.push('  private func callNative(_ method: String, _ args: [String: Any]) -> Any {');
+          sw.push('    let argsData = (try? JSONSerialization.data(withJSONObject: args)) ?? Data("{}".utf8)');
+          sw.push('    let argsJson = String(data: argsData, encoding: .utf8) ?? "{}"');
+          sw.push('    guard let methodC = method.cString(using: .utf8),');
+          sw.push('          let argsC   = argsJson.cString(using: .utf8) else {');
+          sw.push('      return ["ok": false, "code": "CSTRING"]');
+          sw.push('    }');
+          sw.push('    guard let ptr = c_maglev_dispatch(methodC, argsC) else {');
+          sw.push('      return ["ok": false, "code": "NULL_PTR"]');
+          sw.push('    }');
+          sw.push('    defer { c_maglev_free_string(ptr) }');
+          sw.push('    let s = String(cString: ptr)');
+          sw.push('    guard let data = s.data(using: .utf8),');
+          sw.push('          let obj = try? JSONSerialization.jsonObject(with: data) else {');
+          sw.push('      return ["ok": true, "raw": s]');
+          sw.push('    }');
+          sw.push('    return obj');
+          sw.push('  }');
+          sw.push('}');
           fs.writeFileSync('modules/maglev-engine/ios/MaglevEngineModule.swift', sw.join('\n'));
           console.log('Wrote MaglevEngineModule.swift');
           JS
           node /tmp/gen.js
 
-      # ═══════════════════════════════════════════════════════════════════
-      # 9. Header + podspec + config + TS bridge
-      # ═══════════════════════════════════════════════════════════════════
-      - name: "9 — Create header, podspec, config, TS bridge"
+      - name: "9 Header, podspec, config, TS bridge"
         working-directory: maglev-src
         shell: bash
         run: |
@@ -432,6 +473,7 @@ jobs:
           #endif
           #endif
           EOF
+
           cat > modules/maglev-engine/ios/MaglevEngine.podspec <<'EOF'
           Pod::Spec.new do |s|
             s.name         = 'MaglevEngine'
@@ -446,12 +488,14 @@ jobs:
             s.dependency 'ExpoModulesCore'
           end
           EOF
+
           python3 - <<'PY'
           import json, pathlib
           p = pathlib.Path('modules/maglev-engine/expo-module.config.json')
           cfg = json.loads(p.read_text()) if p.exists() else {}
           plats = cfg.get('platforms', ['android'])
-          if 'ios' not in plats: plats.append('ios')
+          if 'ios' not in plats:
+              plats.append('ios')
           cfg['platforms'] = plats
           cfg.setdefault('ios', {})['modules'] = ['MaglevEngineModule']
           cfg.setdefault('android', {})['modules'] = ['MaglevEngineModule']
@@ -459,18 +503,21 @@ jobs:
 
           b = pathlib.Path('modules/maglev-engine/src/MaglevNativeBridge.ts')
           if b.exists():
-              s = b.read_text(); before = s
-              s = s.replace("Platform.OS === 'android' ? requireOptionalNativeModule('MaglevEngine') : null",
-                            "(Platform.OS === 'android' || Platform.OS === 'ios') ? requireOptionalNativeModule('MaglevEngine') : null")
-              s = s.replace('Platform.OS === "android" ? requireOptionalNativeModule("MaglevEngine") : null',
-                            '(Platform.OS === "android" || Platform.OS === "ios") ? requireOptionalNativeModule("MaglevEngine") : null')
-              if s != before: b.write_text(s)
+              s = b.read_text()
+              before = s
+              s = s.replace(
+                  "Platform.OS === 'android' ? requireOptionalNativeModule('MaglevEngine') : null",
+                  "(Platform.OS === 'android' || Platform.OS === 'ios') ? requireOptionalNativeModule('MaglevEngine') : null"
+              )
+              s = s.replace(
+                  'Platform.OS === "android" ? requireOptionalNativeModule("MaglevEngine") : null',
+                  '(Platform.OS === "android" || Platform.OS === "ios") ? requireOptionalNativeModule("MaglevEngine") : null'
+              )
+              if s != before:
+                  b.write_text(s)
           PY
 
-      # ═══════════════════════════════════════════════════════════════════
-      # 10. Build Rust (device arm64 only)
-      # ═══════════════════════════════════════════════════════════════════
-      - name: "10 — Build Rust (device arm64)"
+      - name: "10 Build Rust (device arm64)"
         working-directory: maglev-src/native/maglev-core
         shell: bash
         run: |
@@ -478,10 +525,7 @@ jobs:
           rustup show active-toolchain || true
           cargo build --release --target aarch64-apple-ios
 
-      # ═══════════════════════════════════════════════════════════════════
-      # 11. XCFramework (device arm64 only)
-      # ═══════════════════════════════════════════════════════════════════
-      - name: "11 — Create XCFramework"
+      - name: "11 Create XCFramework"
         working-directory: maglev-src
         shell: bash
         run: |
@@ -492,28 +536,24 @@ jobs:
             -output modules/maglev-engine/ios/MaglevCore.xcframework
           find modules/maglev-engine/ios/MaglevCore.xcframework -maxdepth 3 | head -15
 
-      # ═══════════════════════════════════════════════════════════════════
-      # 12. Expo prebuild
-      # ═══════════════════════════════════════════════════════════════════
-      - name: "12 — Expo prebuild iOS"
+      - name: "12 Expo prebuild"
         working-directory: maglev-src
         shell: bash
         run: npx expo prebuild --platform ios --no-install
 
-      # ═══════════════════════════════════════════════════════════════════
-      # 13. Patch Podfile (disable signing on all pods, relax Swift)
-      # ═══════════════════════════════════════════════════════════════════
-      - name: "13 — Patch Podfile"
+      - name: "13 Patch Podfile"
         working-directory: maglev-src
         shell: bash
         run: |
           python3 - <<'PY'
           import re, pathlib
           p = pathlib.Path('ios/Podfile')
-          if not p.exists(): raise SystemExit('Podfile not found')
+          if not p.exists():
+              raise SystemExit('Podfile not found')
           s = p.read_text()
           if 'CODE_SIGNING_ALLOWED' in s:
-              print('already patched'); raise SystemExit(0)
+              print('already patched')
+              raise SystemExit(0)
           block = '''
     installer.pods_project.targets.each do |target|
       target.build_configurations.each do |config|
@@ -532,28 +572,22 @@ jobs:
           if m:
               s = s[:m.end()] + block + s[m.end():]
           else:
-              if not s.endswith('\n'): s += '\n'
+              if not s.endswith('\n'):
+                  s += '\n'
               s += '\npost_install do |installer|\n' + block + 'end\n'
           p.write_text(s)
           print('Podfile patched')
           PY
 
-      # ═══════════════════════════════════════════════════════════════════
-      # 14. Pod install
-      # ═══════════════════════════════════════════════════════════════════
-      - name: "14 — Pod install"
+      - name: "14 Pod install"
         working-directory: maglev-src/ios
         shell: bash
         run: |
           set -euo pipefail
           pod install --no-repo-update
-          echo "── Podfile.lock (MaglevEngine) ──"
           grep -A2 -i maglev Podfile.lock || true
 
-      # ═══════════════════════════════════════════════════════════════════
-      # 15. Build unsigned archive
-      # ═══════════════════════════════════════════════════════════════════
-      - name: "15 — Build unsigned archive"
+      - name: "15 Build unsigned archive"
         working-directory: maglev-src
         shell: bash
         run: |
@@ -577,25 +611,21 @@ jobs:
             SKIP_INSTALL=NO \
             2>&1 | tee /tmp/xc.log
 
-      # ═══════════════════════════════════════════════════════════════════
-      # 16. Package IPA
-      # ═══════════════════════════════════════════════════════════════════
-      - name: "16 — Package IPA"
+      - name: "16 Package IPA"
         working-directory: maglev-src
         shell: bash
         run: |
           set -euo pipefail
           APP=$(find build/Maglev.xcarchive/Products/Applications -maxdepth 1 -name "*.app" -type d | head -1)
           [ -z "$APP" ] && { echo "no .app produced"; exit 1; }
-          rm -rf build/Payload && mkdir -p build/Payload
+          rm -rf build/Payload
+          mkdir -p build/Payload
           cp -R "$APP" build/Payload/
-          cd build && zip -rq Maglev-unsigned.ipa Payload
+          cd build
+          zip -rq Maglev-unsigned.ipa Payload
           ls -lh Maglev-unsigned.ipa
 
-      # ═══════════════════════════════════════════════════════════════════
-      # 17. Uploads
-      # ═══════════════════════════════════════════════════════════════════
-      - name: "17a — Upload IPA"
+      - name: "17a Upload IPA"
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -604,7 +634,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-      - name: "17b — Upload failure log"
+      - name: "17b Upload failure log"
         if: failure()
         uses: actions/upload-artifact@v4
         with:
@@ -613,15 +643,26 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: "18 — Summary"
+      - name: "18 Summary"
         if: always()
         working-directory: maglev-src
         shell: bash
         run: |
-          echo "════════════════════════════════════════════"
-          echo " Maglev iOS build summary"
-          echo "════════════════════════════════════════════"
-          IPA=$(ls -lh build/Maglev-unsigned.ipa 2>/dev/null | awk '{print $5" "$9}')
-          echo "IPA:          ${IPA:-NOT BUILT}"
-          echo "XCFramework:  $(ls -d modules/maglev-engine/ios/MaglevCore.xcframework 2>/dev/null || echo 'missing')"
-          echo "c_api.rs:     $(ls -la native/maglev-core/src/c_api.rs 2>/dev/null | awk '{print $5" bytes"}' || echo 'missing')"
+          echo "========================================"
+          echo "Maglev iOS build summary"
+          echo "========================================"
+          if [ -f build/Maglev-unsigned.ipa ]; then
+            echo "IPA: $(ls -lh build/Maglev-unsigned.ipa | awk '{printf "%s %s", $5, $9}')"
+          else
+            echo "IPA: NOT BUILT"
+          fi
+          if [ -d modules/maglev-engine/ios/MaglevCore.xcframework ]; then
+            echo "XCFramework: present"
+          else
+            echo "XCFramework: missing"
+          fi
+          if [ -f native/maglev-core/src/c_api.rs ]; then
+            echo "c_api.rs: $(wc -c < native/maglev-core/src/c_api.rs) bytes"
+          else
+            echo "c_api.rs: missing"
+          fi
