@@ -4,9 +4,6 @@ name: iOS Unsigned IPA
 on:
   workflow_dispatch:
   push:
-    branches: [main, dev]
-    paths:
-      - '.github/workflows/ios-unsigned.yml'
 
 jobs:
   build:
@@ -16,7 +13,6 @@ jobs:
     env:
       EXPO_NO_DOCTOR: "1"
       EXPO_NO_TELEMETRY: "1"
-      FORCE_REGEN: "false"
       MAGLEV_REPO: "https://github.com/Kaos599/Maglev.git"
       MAGLEV_REF:  "main"
 
@@ -27,27 +23,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+      # ═══════════════════════════════════════════════════════════════════
+      # 0. Clone Maglev FIRST (overrides defaults.run.working-directory)
+      # ═══════════════════════════════════════════════════════════════════
+      - name: "0 — Clone Maglev"
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          echo "── workspace: $(pwd) ──"
+          ls -la
+          rm -rf maglev-src
+          git clone --depth 1 --branch "$MAGLEV_REF" "$MAGLEV_REPO" maglev-src
+          test -f maglev-src/package.json || { echo "no package.json in Maglev repo"; exit 1; }
+          echo "── maglev-src clone OK ──"
+          ls -la maglev-src | head -20
+
+      # ═══════════════════════════════════════════════════════════════════
+      # 1. Now Node setup works (lockfile exists)
+      # ═══════════════════════════════════════════════════════════════════
+      - name: "1 — Setup Node 22"
+        uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: maglev-src/package-lock.json
 
       # ═══════════════════════════════════════════════════════════════════
-      # 0. Clone Maglev
+      # 2. Caches
       # ═══════════════════════════════════════════════════════════════════
-      - name: "0 — Clone Maglev"
-        working-directory: ${{ github.workspace }}
-        run: |
-          set -euo pipefail
-          rm -rf maglev-src
-          git clone --depth 1 --branch "$MAGLEV_REF" "$MAGLEV_REPO" maglev-src
-          test -f maglev-src/package.json || { echo "no package.json"; exit 1; }
-
-      # ═══════════════════════════════════════════════════════════════════
-      # 1. Caches (after clone so file hashes work)
-      # ═══════════════════════════════════════════════════════════════════
-      - name: "1a — Cache Rust"
+      - name: "2a — Cache Rust"
         uses: actions/cache@v4
         with:
           path: |
@@ -57,7 +61,7 @@ jobs:
           key: rust-ios-${{ runner.os }}-${{ hashFiles('maglev-src/native/maglev-core/Cargo.lock') }}
           restore-keys: rust-ios-${{ runner.os }}-
 
-      - name: "1b — Cache CocoaPods"
+      - name: "2b — Cache CocoaPods"
         uses: actions/cache@v4
         with:
           path: |
@@ -67,9 +71,9 @@ jobs:
           restore-keys: pods-${{ runner.os }}-
 
       # ═══════════════════════════════════════════════════════════════════
-      # 2. Toolchain + targets
+      # 3. Rust toolchain + iOS target
       # ═══════════════════════════════════════════════════════════════════
-      - name: "2 — Install Rust + iOS target"
+      - name: "3 — Rust + iOS target"
         run: |
           set -euo pipefail
           if ! command -v rustup >/dev/null 2>&1; then
@@ -80,14 +84,13 @@ jobs:
           cd native/maglev-core
           echo "── toolchain ──"
           rustup show active-toolchain || true
-          # Device target only — simulator not needed for unsigned IPA
           rustup target add aarch64-apple-ios
           rustup target list --installed | grep apple-ios
 
       # ═══════════════════════════════════════════════════════════════════
-      # 3. JS deps
+      # 4. JS deps
       # ═══════════════════════════════════════════════════════════════════
-      - name: "3 — Install JS deps"
+      - name: "4 — Install JS deps"
         run: |
           set -euo pipefail
           if [ -f package-lock.json ]; then npm ci --prefer-offline --no-audit --no-fund
@@ -96,14 +99,13 @@ jobs:
           else npm install --prefer-offline --no-audit --no-fund; fi
 
       # ═══════════════════════════════════════════════════════════════════
-      # 4. app.json + Cargo.toml patches
+      # 5. Patch app.json + Cargo.toml
       # ═══════════════════════════════════════════════════════════════════
-      - name: "4 — Patch app.json + Cargo.toml"
+      - name: "5 — Patch app.json + Cargo.toml"
         run: |
           python3 - <<'PY'
           import json, re, pathlib
 
-          # ── app.json ──
           p = pathlib.Path('app.json')
           if p.exists():
               try: cfg = json.loads(p.read_text())
@@ -116,7 +118,6 @@ jobs:
                   p.write_text(json.dumps(cfg, indent=2))
                   print('app.json patched')
 
-          # ── Cargo.toml ──
           p = pathlib.Path('native/maglev-core/Cargo.toml')
           if not p.exists(): raise SystemExit(f'Missing: {p}')
           s = p.read_text()
@@ -142,14 +143,13 @@ jobs:
           PY
 
       # ═══════════════════════════════════════════════════════════════════
-      # 5. Patch librqbit-dualstack-sockets (with metadata verify)
+      # 6. Patch librqbit-dualstack-sockets
       # ═══════════════════════════════════════════════════════════════════
-      - name: "5 — Patch librqbit-dualstack-sockets for iOS"
+      - name: "6 — Patch librqbit-dualstack-sockets"
         run: |
           set -euo pipefail
           mkdir -p third_party
           rm -rf third_party/librqbit-dualstack-sockets
-          echo "── download ──"
           curl -fsSL \
             https://static.crates.io/crates/librqbit-dualstack-sockets/librqbit-dualstack-sockets-0.7.0.crate \
             -o /tmp/ds.crate
@@ -157,7 +157,6 @@ jobs:
           tar -xzf /tmp/ds.crate -C /tmp/dsx
           mv /tmp/dsx/librqbit-dualstack-sockets-0.7.0 third_party/librqbit-dualstack-sockets
 
-          echo "── patch bind_device.rs ──"
           python3 - <<'PY'
           import pathlib
           p = pathlib.Path('third_party/librqbit-dualstack-sockets/src/bind_device.rs')
@@ -167,10 +166,9 @@ jobs:
           s = s.replace('#[cfg(not(any(target_os = "macos", windows)))]',
                         '#[cfg(not(any(target_vendor = "apple", windows)))]')
           if s == before: raise SystemExit('ERROR: bind_device.rs pattern mismatch')
-          p.write_text(s); print('  bind_device.rs patched')
+          p.write_text(s); print('bind_device.rs patched')
           PY
 
-          echo "── insert [patch.crates-io] ──"
           python3 - <<'PY'
           import pathlib, os, re
           crate = pathlib.Path('native/maglev-core/Cargo.toml').resolve()
@@ -187,7 +185,7 @@ jobs:
               rel = os.path.relpath(patch_dir, target.parent)
               entry = f'librqbit-dualstack-sockets = {{ path = "{rel}" }}'
               text = target.read_text()
-              if entry in text: print(f'  {target}: already present'); continue
+              if entry in text: continue
               m = re.search(r'^\[patch\.crates-io\]\s*$', text, re.MULTILINE)
               if m:
                   start = m.end()
@@ -201,9 +199,8 @@ jobs:
               print(f'  {target}: patch added')
           PY
 
-          echo "── verify via cargo metadata ──"
           cd native/maglev-core
-          set +e; cargo update -p librqbit-dualstack-sockets 2>&1 | tail -3; set -e
+          set +e; cargo update -p librqbit-dualstack-sockets 2>&1 | tail -2; set -e
           VERIFY=$(cargo metadata --format-version 1 2>/dev/null | \
             python3 -c "
           import sys, json
@@ -214,9 +211,8 @@ jobs:
                   print(p.get('source') or 'LOCAL'); sys.exit(0)
           print('NOT_FOUND'); sys.exit(1)
           " || true)
-          echo "  resolved source: $VERIFY"
+          echo "  source: $VERIFY"
           if [ "$VERIFY" != "LOCAL" ]; then
-            echo "  ✗ not patched — trying Cargo.lock delete"
             find ../.. -maxdepth 4 -name Cargo.lock -delete 2>/dev/null || true
             VERIFY=$(cargo metadata --format-version 1 2>/dev/null | \
               python3 -c "
@@ -228,31 +224,27 @@ jobs:
                   print(p.get('source') or 'LOCAL'); sys.exit(0)
           " || true)
           fi
-          [ "$VERIFY" = "LOCAL" ] || { echo "  ✗ FAIL: source=$VERIFY"; exit 1; }
-          echo "  ✓ PATCHED"
+          [ "$VERIFY" = "LOCAL" ] || { echo "FAIL: source=$VERIFY"; exit 1; }
+          echo "  PATCHED"
 
       # ═══════════════════════════════════════════════════════════════════
-      # 6. lib.rs + all jni.rs module gates
+      # 7. Gate Android-only modules
       # ═══════════════════════════════════════════════════════════════════
-      - name: "6 — Gate Android-only modules"
+      - name: "7 — Gate Android-only modules"
         run: |
           python3 - <<'PY'
           import re, pathlib
-
           src = pathlib.Path('native/maglev-core/src').resolve()
           lib = src / 'lib.rs'
-          if not lib.exists(): raise SystemExit(f'Missing: {lib}')
           s = lib.read_text()
           if 'pub mod jni;' in s and '#[cfg(target_os = "android")]\npub mod jni;' not in s:
               s = s.replace('pub mod jni;', '#[cfg(target_os = "android")]\npub mod jni;')
           if 'pub mod c_api;' not in s:
               s += '\n#[cfg(any(target_os = "ios", target_os = "macos"))]\npub mod c_api;\n'
           lib.write_text(s)
-          print('lib.rs patched')
 
           mod_re = re.compile(r'^(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+jni\b')
           cfg_android_re = re.compile(r'#\[cfg.*\b(?:target_os\s*=\s*"android"|android)\b')
-
           def gate(fp, pattern):
               text = fp.read_text(); lines = text.splitlines(); new_lines = []; changed = False
               for i, line in enumerate(lines):
@@ -263,32 +255,28 @@ jobs:
                           indent = line[:len(line) - len(line.lstrip())]
                           new_lines.append(f'{indent}#[cfg(target_os = "android")]')
                           new_lines.append(line); changed = True
-                          print(f'  gated {fp.name}: {line.strip()}')
                   else: new_lines.append(line)
               if changed:
                   r = '\n'.join(new_lines)
                   if text.endswith('\n'): r += '\n'
                   fp.write_text(r)
-
           for jf in sorted(src.rglob('jni.rs')):
               parent = jf.parent
               cands = ([src / 'lib.rs', src / 'main.rs'] if parent == src
                        else [src / f'{parent.relative_to(src)}.rs', parent / 'mod.rs'])
               for c in cands:
                   if c.exists(): gate(c, mod_re)
-              print(f'  processed jni.rs at {jf.relative_to(src.parent)}')
-
           if (src / 'android_log.rs').exists():
               alog_re = re.compile(r'^(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+android_log\b')
               for c in [src / 'lib.rs', src / 'main.rs']:
                   if c.exists(): gate(c, alog_re)
-          print('Step 6 done')
+          print('gated')
           PY
 
       # ═══════════════════════════════════════════════════════════════════
-      # 7. Generate C ABI + Swift module from NativeCore.kt
+      # 8. Generate C ABI + Swift module
       # ═══════════════════════════════════════════════════════════════════
-      - name: "7 — Generate C ABI + Swift module"
+      - name: "8 — Generate C ABI + Swift module"
         run: |
           set -euo pipefail
           KT=$(find modules -name NativeCore.kt -type f | head -1)
@@ -321,7 +309,6 @@ jobs:
           }
           console.log(`Found ${fns.length} NativeCore methods`);
 
-          const rustPath = 'native/maglev-core/src/c_api.rs';
           let rust = [
             'use std::ffi::{CStr, CString};','use std::os::raw::c_char;','',
             '#[no_mangle]','pub extern "C" fn maglev_free_string(s: *mut c_char) {',
@@ -336,7 +323,7 @@ jobs:
             rust.push(`        "${fn.name}" => r#"{"ok":false,"code":"NOT_IMPLEMENTED","method":"${fn.name}"}"#.to_string(),`);
           rust.push('        _ => r#"{"ok":false,"code":"UNKNOWN_METHOD"}"#.to_string(),','    };',
             '    CString::new(result).unwrap_or_else(|_| CString::new(r#"{"ok":false,"code":"CSTRING_ERROR"}"#).unwrap()).into_raw()','}');
-          fs.writeFileSync(rustPath, rust.join('\n'));
+          fs.writeFileSync('native/maglev-core/src/c_api.rs', rust.join('\n'));
           console.log('Wrote c_api.rs');
 
           const swiftType = (kt) => { const t = kt.replace(/\?$/, '');
@@ -378,14 +365,13 @@ jobs:
             '          let obj = try? JSONSerialization.jsonObject(with: data) else {',
             '      return ["ok": true, "raw": s]','    }','    return obj','  }','}');
           fs.writeFileSync('modules/maglev-engine/ios/MaglevEngineModule.swift', sw.join('\n'));
-          console.log('Wrote MaglevEngineModule.swift');
           JS
           node /tmp/gen.js
 
       # ═══════════════════════════════════════════════════════════════════
-      # 8. Header + podspec + config + TS bridge
+      # 9. Header + podspec + config + TS bridge
       # ═══════════════════════════════════════════════════════════════════
-      - name: "8 — Create header, podspec, config, TS bridge"
+      - name: "9 — Create header, podspec, config, TS bridge"
         run: |
           set -euo pipefail
           cat > modules/maglev-engine/ios/maglev_core.h <<'EOF'
@@ -426,7 +412,6 @@ jobs:
           cfg.setdefault('android', {})['modules'] = ['MaglevEngineModule']
           p.write_text(json.dumps(cfg, indent=2))
 
-          # TS bridge
           b = pathlib.Path('modules/maglev-engine/src/MaglevNativeBridge.ts')
           if b.exists():
               s = b.read_text(); before = s
@@ -438,37 +423,34 @@ jobs:
           PY
 
       # ═══════════════════════════════════════════════════════════════════
-      # 9. Build Rust — DEVICE ONLY (no simulator → ~12 min saved)
+      # 10. Build Rust (device only)
       # ═══════════════════════════════════════════════════════════════════
-      - name: "9 — Build Rust (device arm64)"
+      - name: "10 — Build Rust (device arm64)"
         working-directory: maglev-src/native/maglev-core
         run: |
           set -euo pipefail
-          echo "── toolchain ──"
           rustup show active-toolchain || true
-          echo "── building aarch64-apple-ios ──"
           cargo build --release --target aarch64-apple-ios
 
       # ═══════════════════════════════════════════════════════════════════
-      # 10. Single-arch XCFramework
+      # 11. XCFramework
       # ═══════════════════════════════════════════════════════════════════
-      - name: "10 — Create XCFramework"
+      - name: "11 — Create XCFramework"
         run: |
           set -euo pipefail
           rm -rf modules/maglev-engine/ios/MaglevCore.xcframework
           xcodebuild -create-xcframework \
             -library native/maglev-core/target/aarch64-apple-ios/release/libmaglev_core.a \
             -output modules/maglev-engine/ios/MaglevCore.xcframework
-          echo "── structure ──"
           find modules/maglev-engine/ios/MaglevCore.xcframework -maxdepth 3 | head -15
 
       # ═══════════════════════════════════════════════════════════════════
-      # 11. Prebuild + Podfile patch
+      # 12. Prebuild + Podfile patch
       # ═══════════════════════════════════════════════════════════════════
-      - name: "11 — Expo prebuild"
+      - name: "12 — Expo prebuild"
         run: npx expo prebuild --platform ios --no-install
 
-      - name: "12 — Patch Podfile (disable pod signing)"
+      - name: "13 — Patch Podfile (disable signing)"
         run: |
           python3 - <<'PY'
           import re, pathlib
@@ -476,7 +458,7 @@ jobs:
           if not p.exists(): raise SystemExit('Podfile not found')
           s = p.read_text()
           if 'CODE_SIGNING_ALLOWED' in s:
-              print('Podfile already patched'); raise SystemExit(0)
+              print('already patched'); raise SystemExit(0)
           block = '''
     installer.pods_project.targets.each do |target|
       target.build_configurations.each do |config|
@@ -502,26 +484,24 @@ jobs:
           PY
 
       # ═══════════════════════════════════════════════════════════════════
-      # 13. Pod install — NO --repo-update (~3 min saved, CDN handles freshness)
+      # 14. Pod install
       # ═══════════════════════════════════════════════════════════════════
-      - name: "13 — Pod install"
+      - name: "14 — Pod install"
         working-directory: maglev-src/ios
         run: |
           set -euo pipefail
           pod install --no-repo-update
-          echo "── Podfile.lock (MaglevEngine) ──"
           grep -A2 -i maglev Podfile.lock || true
 
       # ═══════════════════════════════════════════════════════════════════
-      # 14. Build — SINGLE ATTEMPT, DEVICE ONLY (no simulator fallback)
+      # 15. Build unsigned archive
       # ═══════════════════════════════════════════════════════════════════
-      - name: "14 — Build unsigned archive"
+      - name: "15 — Build unsigned archive"
         run: |
           set -euo pipefail
           WORKSPACE=$(ls -d ios/*.xcworkspace | head -1)
           SCHEME=$(basename "$WORKSPACE" .xcworkspace)
-          echo "Workspace=$WORKSPACE  Scheme=$SCHEME"
-
+          echo "Workspace=$WORKSPACE Scheme=$SCHEME"
           xcodebuild -workspace "$WORKSPACE" -scheme "$SCHEME" \
             -configuration Release \
             -sdk iphoneos \
@@ -539,9 +519,9 @@ jobs:
             2>&1 | tee /tmp/xc.log
 
       # ═══════════════════════════════════════════════════════════════════
-      # 15. Package IPA
+      # 16. Package IPA
       # ═══════════════════════════════════════════════════════════════════
-      - name: "15 — Package IPA"
+      - name: "16 — Package IPA"
         run: |
           set -euo pipefail
           APP=$(find build/Maglev.xcarchive/Products/Applications -maxdepth 1 -name "*.app" -type d | head -1)
@@ -552,9 +532,9 @@ jobs:
           ls -lh Maglev-unsigned.ipa
 
       # ═══════════════════════════════════════════════════════════════════
-      # 16. Uploads
+      # 17. Uploads
       # ═══════════════════════════════════════════════════════════════════
-      - name: "16a — Upload IPA"
+      - name: "17a — Upload IPA"
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -563,7 +543,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-      - name: "16b — Upload failure log"
+      - name: "17b — Upload failure log"
         if: failure()
         uses: actions/upload-artifact@v4
         with:
@@ -572,7 +552,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: "17 — Summary"
+      - name: "18 — Summary"
         if: always()
         run: |
           echo "════════════════════════════════════════════"
