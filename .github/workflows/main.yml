@@ -12,6 +12,9 @@ jobs:
     timeout-minutes: 30
 
     steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v7
+
       - name: Download original repo (for the app icon)
         uses: actions/checkout@v7
         with:
@@ -22,12 +25,16 @@ jobs:
         run: |
           mkdir -p ios
           cat > ios/App.swift <<'SWIFT'
+          // Maglev for iOS. Based on Maglev by Harsh (Kaos599): https://github.com/Kaos599/Maglev
+          // Modified December 2026: rewritten in SwiftUI for iPhone, new colors, fewer features.
+          // License: GNU GPL version 3 (see LICENSE.txt). No warranty.
           import SwiftUI
           import UIKit
+          import WebKit
 
-          let bg = Color(red: 0.02, green: 0.027, blue: 0.039)
-          let surface = Color(red: 0.067, green: 0.094, blue: 0.13)
-          let lime = Color(red: 0.8, green: 1, blue: 0)
+          let bg = Color(red: 0.063, green: 0.043, blue: 0.11)
+          let surface = Color(red: 0.125, green: 0.094, blue: 0.2)
+          let accent = Color(red: 1, green: 0.62, blue: 0.35)
 
           enum TransferState: String, Codable { case downloading, paused, done, failed }
 
@@ -193,12 +200,115 @@ jobs:
                   WindowGroup {
                       TabView {
                           TransfersView().tabItem { Label("Transfers", systemImage: "arrow.down.square") }
+                          BrowserView().tabItem { Label("Browser", systemImage: "globe") }
                           SettingsView().tabItem { Label("Settings", systemImage: "gearshape") }
                       }
-                      .tint(lime)
+                      .tint(accent)
                       .preferredColorScheme(.dark)
                       .environmentObject(Store.shared)
                   }
+              }
+          }
+
+          final class Browser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
+              let web = WKWebView()
+              @Published var address = ""
+              @Published var message: String?
+
+              override init() {
+                  super.init()
+                  web.navigationDelegate = self
+                  web.uiDelegate = self
+                  web.allowsBackForwardNavigationGestures = true
+                  go("https://duckduckgo.com")
+              }
+
+              func go(_ text: String) {
+                  let t = text.trimmingCharacters(in: .whitespaces)
+                  var url = URL(string: t.contains("://") ? t : "https://" + t)
+                  if t.contains(" ") || !t.contains(".") {
+                      var search = URLComponents(string: "https://duckduckgo.com/")!
+                      search.queryItems = [URLQueryItem(name: "q", value: t)]
+                      url = search.url
+                  }
+                  if let url { web.load(URLRequest(url: url)) }
+              }
+
+              func download(_ url: URL) {
+                  guard ["http", "https"].contains(url.scheme ?? "") else {
+                      message = "This kind of link cannot be downloaded"
+                      return
+                  }
+                  web.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
+                      cookies.forEach { HTTPCookieStorage.shared.setCookie($0) }
+                      Store.shared.add(url)
+                      self.message = "Added to Transfers"
+                  }
+              }
+
+              func grab() {
+                  let js = "(function(){var v=document.querySelector('video,audio');return v?(v.currentSrc||v.src):''})()"
+                  web.evaluateJavaScript(js) { result, _ in
+                      if let s = result as? String, !s.isEmpty, let url = URL(string: s) {
+                          self.download(url)
+                      } else if let url = self.web.url {
+                          self.download(url)
+                      }
+                  }
+              }
+
+              func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                           decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+                  let header = (response.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition") ?? ""
+                  if let url = response.response.url, !response.canShowMIMEType || header.lowercased().hasPrefix("attachment") {
+                      decisionHandler(.cancel)
+                      download(url)
+                  } else {
+                      decisionHandler(.allow)
+                  }
+              }
+
+              func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+                  address = web.url?.absoluteString ?? ""
+              }
+
+              func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                           for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+                  web.load(action.request)
+                  return nil
+              }
+          }
+
+          struct WebPage: UIViewRepresentable {
+              let web: WKWebView
+              func makeUIView(context: Context) -> WKWebView { web }
+              func updateUIView(_ view: WKWebView, context: Context) {}
+          }
+
+          struct BrowserView: View {
+              @StateObject private var browser = Browser()
+
+              var body: some View {
+                  VStack(spacing: 0) {
+                      TextField("Search or type address", text: $browser.address)
+                          .keyboardType(.webSearch).textInputAutocapitalization(.never).autocorrectionDisabled()
+                          .onSubmit { browser.go(browser.address) }
+                          .padding(10).background(surface).cornerRadius(10).padding(8)
+                      WebPage(web: browser.web)
+                      HStack {
+                          Button { browser.web.goBack() } label: { Image(systemName: "chevron.left") }
+                          Spacer()
+                          Button { browser.web.goForward() } label: { Image(systemName: "chevron.right") }
+                          Spacer()
+                          Button { browser.web.reload() } label: { Image(systemName: "arrow.clockwise") }
+                          Spacer()
+                          Button { browser.grab() } label: { Label("Download", systemImage: "arrow.down.circle.fill") }
+                      }.padding()
+                  }
+                  .background(bg.ignoresSafeArea())
+                  .alert(browser.message ?? "", isPresented: Binding(
+                      get: { browser.message != nil },
+                      set: { if !$0 { browser.message = nil } })) { Button("OK") {} }
               }
           }
 
@@ -242,7 +352,7 @@ jobs:
                           adding = true
                       } label: {
                           Image(systemName: "plus").font(.title.bold()).foregroundColor(.black)
-                              .frame(width: 58, height: 58).background(lime).cornerRadius(16)
+                              .frame(width: 58, height: 58).background(accent).cornerRadius(16)
                       }.padding(20)
                   }
                   .alert("Add link", isPresented: $adding) {
@@ -264,7 +374,7 @@ jobs:
                   Button(title) { filter = value }
                       .font(.subheadline.bold())
                       .padding(.horizontal, 14).padding(.vertical, 8)
-                      .background(filter == value ? lime : surface)
+                      .background(filter == value ? accent : surface)
                       .foregroundColor(filter == value ? .black : .white)
                       .cornerRadius(10)
               }
@@ -280,7 +390,7 @@ jobs:
                   VStack(alignment: .leading, spacing: 8) {
                       Text(item.name).font(.system(.subheadline, design: .monospaced)).lineLimit(2)
                       if item.state != .done && item.total > 0 {
-                          ProgressView(value: min(Double(item.done) / Double(item.total), 1)).tint(lime)
+                          ProgressView(value: min(Double(item.done) / Double(item.total), 1)).tint(accent)
                       }
                       Text(item.error ?? "\(item.state.rawValue.capitalized) · \(size(item.done))")
                           .font(.caption).foregroundColor(item.state == .failed ? .red : .gray)
@@ -310,6 +420,16 @@ jobs:
                               store.save()
                           }
                           Text("Files are in the Files app: On My iPhone > Maglev").foregroundColor(.gray)
+                  Section("About") {
+                      Text("Based on Maglev by Harsh (Kaos599). Modified December 2026 for iPhone in SwiftUI. Free software under GNU GPL v3, with no warranty.")
+                      Link("Original source code", destination: URL(string: "https://github.com/Kaos599/Maglev")!)
+                      NavigationLink("License (GPL-3.0)") {
+                          ScrollView {
+                              Text((try? String(contentsOf: Bundle.main.url(forResource: "LICENSE", withExtension: "txt")!)) ?? "")
+                                  .font(.caption).padding()
+                          }
+                      }
+                  }
                       }
                       .navigationTitle("Settings")
                   }
@@ -325,7 +445,7 @@ jobs:
               type: application
               platform: iOS
               deploymentTarget: "16.4"
-              sources: [App.swift, Assets.xcassets]
+              sources: [App.swift, Assets.xcassets, LICENSE.txt]
               info:
                 path: Info.plist
                 properties:
@@ -350,6 +470,18 @@ jobs:
           sips -z 1024 1024 maglev/assets/icon.png --out "$SET/icon.png"
           echo '{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' > "$SET/Contents.json"
 
+      - name: Add license
+        run: cp maglev/LICENSE ios/LICENSE.txt
+
+      - name: Upload source code (GPL-3.0)
+        uses: actions/upload-artifact@v7
+        with:
+          name: Maglev-ios-source
+          path: |
+            ios
+            .github/workflows
+          include-hidden-files: true
+
       - name: Generate Xcode project
         run: |
           brew install xcodegen
@@ -361,7 +493,18 @@ jobs:
           cd ios
           xcodebuild -project Maglev.xcodeproj -scheme Maglev -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO build
+            CODE_SIGNING_ALLOWED=NO build > build.log 2>&1 || {
+              grep -E "error:" build.log | head -40
+              exit 1
+            }
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: xcodebuild-log
+          path: ios/build.log
+          if-no-files-found: ignore
 
       - name: Package IPA
         run: |
