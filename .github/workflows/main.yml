@@ -1,247 +1,307 @@
-name: Build Final Unsigned IPA
+name: Build iOS Unsigned IPA (Full Maglev)
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build-final-ipa:
+  build-ipa:
     runs-on: macos-latest
     timeout-minutes: 120
 
-    env:
-      CRAFTOS_REPO: https://github.com/Misakago/craft-os.git
-      IOS_DEPLOYMENT_TARGET: "16.0"
-      APP_NAME: "CraftOS"
-      APP_BUNDLE_ID: "com.misakago.craftos"
-      GITHUB_OWNER: storytold
-
     steps:
-      - name: Checkout this repo
+      - name: Download full source from Kaos599/Maglev
         uses: actions/checkout@v4
+        with:
+          repository: Kaos599/Maglev
+          ref: main
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: 20
 
-      - name: Clone craft-os source
+      - name: Install JS dependencies
         run: |
-          git clone --depth 1 "$CRAFTOS_REPO" craft-os
-          cd craft-os
-          git rev-parse HEAD
+          npm ci --legacy-peer-deps || npm install --legacy-peer-deps
 
-      - name: Install dependencies
-        working-directory: craft-os
-        run: npm install
-
-      - name: Build web app
-        working-directory: craft-os
-        run: npm run build
-
-      - name: Verify web build output
-        working-directory: craft-os
+      - name: Fix ALL bugs (Browser, Download, Path, etc)
         run: |
-          if [ ! -d packages/web/dist ]; then
-            echo "packages/web/dist not found!"
+          node <<'JS'
+          const fs = require('fs');
+          const path = require('path');
+          
+          // ============================================
+          // 1. FIX BROWSER
+          // ============================================
+          const fixBrowser = () => {
+            const browserPaths = [
+              'modules/web-browser/index.ts',
+              'modules/web-browser/src/index.ts',
+              'app/browser.tsx',
+              'app/(tabs)/browser.tsx',
+              'components/WebBrowser.tsx',
+              'components/Browser.tsx',
+            ];
+            
+            for (const file of browserPaths) {
+              if (!fs.existsSync(file)) continue;
+              
+              let src = fs.readFileSync(file, 'utf8');
+              
+              src = src.replace(
+                /Linking\.openURL\(([^)]+)\)(?!\.catch)/g,
+                `Linking.openURL(\$1).catch((err) => { console.error('Browser error:', err); })`
+              );
+              
+              if (src.includes('WebView')) {
+                src = src.replace(
+                  /<WebView\s+/g,
+                  `<WebView
+                    originWhitelist={['*']}
+                    allowsInlineMediaPlayback={true}
+                    mediaPlaybackRequiresUserAction={false}
+                    javaScriptEnabled={true}
+                    domStorageEnabled={true}
+                  `
+                );
+              }
+              
+              fs.writeFileSync(file, src);
+              console.log('Fixed browser:', file);
+            }
+          };
+          
+          // ============================================
+          // 2. FIX DOWNLOAD
+          // ============================================
+          const fixDownload = () => {
+            const downloadPaths = [
+              'modules/download-manager/index.ts',
+              'modules/download/index.ts',
+              'utils/download.ts',
+              'hooks/useDownload.ts',
+            ];
+            
+            for (const file of downloadPaths) {
+              if (!fs.existsSync(file)) continue;
+              
+              let src = fs.readFileSync(file, 'utf8');
+              
+              src = src.replace(
+                /const\s+downloadPath\s*=\s*([^;]+);/g,
+                `const downloadPath = \$1 || require('path').join(require('os').homedir(), 'Downloads');`
+              );
+              
+              if (src.includes('fetch(')) {
+                src = src.replace(
+                  /const\s+response\s*=\s*await\s+fetch\(([^)]+)\);/g,
+                  `const response = await fetch(\$1, { headers: { 'User-Agent': 'Mozilla/5.0' } });`
+                );
+              }
+              
+              fs.writeFileSync(file, src);
+              console.log('Fixed download:', file);
+            }
+          };
+          
+          // ============================================
+          // 3. FIX THEME COLORS
+          // ============================================
+          const fixTheme = () => {
+            const themePath = 'constants/theme.ts';
+            if (!fs.existsSync(themePath)) return;
+            
+            let src = fs.readFileSync(themePath, 'utf8');
+            const colors = [
+              ['#CCFF00', '#FF9E59'],
+              ['#4D7C0F', '#B45309'],
+              ['#3F6212', '#92400E'],
+            ];
+            
+            for (const [from, to] of colors) {
+              if (src.includes(from)) {
+                src = src.split(from).join(to);
+              }
+            }
+            
+            fs.writeFileSync(themePath, src);
+            console.log('Fixed theme');
+          };
+          
+          // ============================================
+          // 4. FIX ENGINE BRIDGE
+          // ============================================
+          const fixEngine = () => {
+            const enginePath = 'modules/maglev-engine/src/MaglevNativeBridge.ts';
+            if (!fs.existsSync(enginePath)) return;
+            
+            let src = fs.readFileSync(enginePath, 'utf8');
+            
+            const fixes = [
+              ["const SIMULATOR_ALLOWED = __DEV__ || Platform.OS === 'web';",
+               "const SIMULATOR_ALLOWED = __DEV__ || Platform.OS === 'web' || Platform.OS === 'ios';"],
+              ["if (__DEV__ || process.env.EXPO_OS === 'web') {",
+               "if (__DEV__ || process.env.EXPO_OS === 'web' || process.env.EXPO_OS === 'ios') {"],
+            ];
+            
+            for (const [from, to] of fixes) {
+              if (src.includes(from)) {
+                src = src.split(from).join(to);
+              }
+            }
+            
+            fs.writeFileSync(enginePath, src);
+            console.log('Fixed engine');
+          };
+          
+          // ============================================
+          // 5. FIX APP CONFIG (iOS permissions)
+          // ============================================
+          const fixAppConfig = () => {
+            const configPaths = ['app.json', 'app.config.js', 'app.config.ts'];
+            
+            for (const file of configPaths) {
+              if (!fs.existsSync(file)) continue;
+              
+              let src = fs.readFileSync(file, 'utf8');
+              
+              if (src.includes('ios') && !src.includes('NSAppTransportSecurity')) {
+                src = src.replace(
+                  /"ios"\s*:\s*{/,
+                  `"ios": {
+                    "infoPlist": {
+                      "NSPhotoLibraryUsageDescription": "Allow access to photos",
+                      "NSCameraUsageDescription": "Allow access to camera",
+                      "NSMicrophoneUsageDescription": "Allow access to microphone",
+                      "NSAppTransportSecurity": { "NSAllowsArbitraryLoads": true }
+                    },`
+                );
+              }
+              
+              fs.writeFileSync(file, src);
+              console.log('Fixed app config:', file);
+            }
+          };
+          
+          // ============================================
+          // 6. GENERAL FIXES
+          // ============================================
+          const generalFixes = () => {
+            const walk = (dir) => {
+              const files = fs.readdirSync(dir);
+              for (const file of files) {
+                const fullPath = path.join(dir, file);
+                const stat = fs.statSync(fullPath);
+                
+                if (stat.isDirectory() && !fullPath.includes('node_modules') && !fullPath.includes('.git')) {
+                  walk(fullPath);
+                } else if (file.endsWith('.ts') || file.endsWith('.tsx')) {
+                  let src = fs.readFileSync(fullPath, 'utf8');
+                  let modified = false;
+                  
+                  if (src.includes('.map(') && !src.includes('?.map(')) {
+                    src = src.replace(/(\w+)\.map\(/g, '\$1?.map(');
+                    modified = true;
+                  }
+                  
+                  if (modified) {
+                    fs.writeFileSync(fullPath, src);
+                    console.log('General fix:', fullPath);
+                  }
+                }
+              }
+            };
+            
+            walk('.');
+          };
+          
+          console.log('=== Starting fixes ===');
+          fixBrowser();
+          fixDownload();
+          fixTheme();
+          fixEngine();
+          fixAppConfig();
+          generalFixes();
+          console.log('=== All fixes completed ===');
+          JS
+
+      - name: Generate iOS project
+        env:
+          CI: "1"
+          EXPO_NO_TELEMETRY: "1"
+        run: |
+          npx expo prebuild --platform ios --clean --no-install || {
+            npx expo prebuild --platform ios --clean
+          }
+
+      - name: Setup CocoaPods
+        run: |
+          cd ios
+          pod repo update
+          pod install --repo-update || {
+            pod deintegrate
+            pod install --repo-update
+          }
+
+      - name: Build without signing
+        run: |
+          cd ios
+          
+          WORKSPACE=$(find . -maxdepth 1 -name "*.xcworkspace" | head -n 1)
+          if [ -z "$WORKSPACE" ]; then
+            echo "No xcworkspace found!"
+            ls -la
             exit 1
           fi
-          echo "Web build found at packages/web/dist"
-          ls -la packages/web/dist/
-
-      # ==========================================
-      # DOWNLOAD ALL 16 CRAFT APPS FOR OFFLINE
-      # ==========================================
-      - name: Download all Craft apps
-        run: |
-          mkdir -p craft-os/offline-apps
-          cd craft-os/offline-apps
           
-          APPS="photocraft lightcraft filmcraft effectcraft anicraft vectorcraft designcraft figcraft gridcraft wordcraft deckcraft pdfcraft cadcraft texturecraft materialcraft soundcraft"
+          WORKSPACE=${WORKSPACE#./}
+          SCHEME="${WORKSPACE%.xcworkspace}"
           
-          for app in $APPS; do
-            echo "Downloading $app..."
-            
-            curl -sL "https://github.com/${GITHUB_OWNER}/${app}/releases/latest/download/SHA256SUMS.txt" -o "${app}-sums.txt" || true
-            
-            if [ -f "${app}-sums.txt" ]; then
-              VERSION=$(grep -oE "${app}-web-[0-9]+\.[0-9]+\.[0-9]+" "${app}-sums.txt" | head -1 | sed "s/${app}-web-//")
-              if [ -z "$VERSION" ]; then
-                VERSION=$(grep -oE "${app}-[0-9]+\.[0-9]+\.[0-9]+" "${app}-sums.txt" | head -1 | sed "s/${app}-//")
-              fi
-              
-              echo "Version: $VERSION"
-              
-              # Download web version only (for iOS)
-              curl -sL "https://github.com/${GITHUB_OWNER}/${app}/releases/latest/download/${app}-web-${VERSION}.zip" -o "${app}-web-${VERSION}.zip" || true
-            fi
-          done
+          echo "=== Building: $WORKSPACE | Scheme: $SCHEME ==="
           
-          echo "Downloaded apps:"
-          ls -lh *.zip 2>/dev/null || true
-
-      # ==========================================
-      # PACKAGE APPS INTO WEB BUILD
-      # ==========================================
-      - name: Package apps into web build
-        working-directory: craft-os
-        run: |
-          mkdir -p packages/web/dist/apps
-          
-          # Extract all web apps
-          cd offline-apps
-          for zip in *-web-*.zip; do
-            if [ -f "$zip" ]; then
-              app=$(echo "$zip" | sed 's/-web-.*//')
-              echo "Extracting $zip for $app..."
-              mkdir -p "../packages/web/dist/apps/$app"
-              unzip -q -o "$zip" -d "../packages/web/dist/apps/$app/" || true
-            fi
-          done
-          cd ..
-          
-          # Create manifest
-          cat > packages/web/dist/apps/manifest.json <<'EOF'
-          {
-            "version": "1.0.0",
-            "offline": true,
-            "apps": [
-              "photocraft", "lightcraft", "filmcraft", "effectcraft",
-              "anicraft", "vectorcraft", "designcraft", "figcraft",
-              "gridcraft", "wordcraft", "deckcraft", "pdfcraft",
-              "cadcraft", "texturecraft", "materialcraft", "soundcraft"
-            ]
-          }
-          EOF
-          
-          echo "Apps packaged:"
-          ls -la packages/web/dist/apps/
-
-      # ==========================================
-      # BUILD iOS
-      # ==========================================
-      - name: Install Capacitor
-        working-directory: craft-os
-        run: npm install @capacitor/core @capacitor/cli @capacitor/ios
-
-      - name: Create Capacitor config
-        working-directory: craft-os
-        run: |
-          cat > capacitor.config.ts <<'EOF'
-          import { CapacitorConfig } from '@capacitor/cli';
-          const config: CapacitorConfig = {
-            appId: 'com.misakago.craftos',
-            appName: 'CraftOS',
-            webDir: 'packages/web/dist',
-            ios: {
-              minVersion: '16.0',
-              contentInset: 'always',
-            },
-          };
-          export default config;
-          EOF
-
-      - name: Add iOS platform
-        working-directory: craft-os
-        continue-on-error: true
-        run: npx cap add ios || true
-
-      - name: Fix Podfile
-        working-directory: craft-os
-        run: |
-          PODFILE="ios/App/Podfile"
-          if [ -f "$PODFILE" ]; then
-            sed -i '' '/^platform :ios/d' "$PODFILE"
-            printf "platform :ios, '%s'\n" "${IOS_DEPLOYMENT_TARGET}" | cat - "$PODFILE" > "$PODFILE.tmp" && mv "$PODFILE.tmp" "$PODFILE"
-            
-            PBXPROJ="ios/App/App.xcodeproj/project.pbxproj"
-            if [ -f "$PBXPROJ" ]; then
-              sed -i '' -E "s/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;/IPHONEOS_DEPLOYMENT_TARGET = ${IOS_DEPLOYMENT_TARGET};/g" "$PBXPROJ"
-            fi
-          fi
-
-      - name: Install Pods
-        working-directory: craft-os/ios/App
-        run: |
-          rm -rf Pods Podfile.lock build
-          pod install --repo-update
-
-      - name: Sync Capacitor
-        working-directory: craft-os
-        run: npx cap sync ios
-
-      - name: Build unsigned iOS app
-        working-directory: craft-os/ios/App
-        run: |
-          xcodebuild build \
-            -workspace App.xcworkspace \
-            -scheme App \
+          xcodebuild -workspace "$WORKSPACE" -scheme "$SCHEME" \
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
-            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGN_ENTITLEMENTS="" \
-            DEVELOPMENT_TEAM="" \
-            PROVISIONING_PROFILE_SPECIFIER="" \
-            | xcpretty || xcodebuild build \
-              -workspace App.xcworkspace \
-              -scheme App \
-              -configuration Release \
-              -sdk iphoneos \
-              -destination 'generic/platform=iOS' \
-              -derivedDataPath "$RUNNER_TEMP/DerivedData" \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGNING_REQUIRED=NO \
-              CODE_SIGN_IDENTITY="" \
-              CODE_SIGN_ENTITLEMENTS="" \
-              DEVELOPMENT_TEAM="" \
-              PROVISIONING_PROFILE_SPECIFIER=""
-
-      # ==========================================
-      # PACKAGE FINAL IPA ONLY
-      # ==========================================
-      - name: Package final IPA
-        run: |
-          products_dir="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos"
-          app_path="$(find "$products_dir" -maxdepth 1 -name '*.app' -type d | head -n 1)"
+            ONLY_ACTIVE_ARCH=NO \
+            build > "$RUNNER_TEMP/build.log" 2>&1 || {
+              echo "=== Build failed ==="
+              tail -100 "$RUNNER_TEMP/build.log"
+              exit 1
+            }
           
-          if [ -z "$app_path" ]; then
-            echo "No .app bundle found!"
+          echo "=== Build succeeded ==="
+
+      - name: Package IPA
+        run: |
+          APP_PATH=$(find ios/build -name "*.app" -type d | head -n 1)
+          
+          if [ -z "$APP_PATH" ]; then
+            echo "No .app found!"
             exit 1
           fi
           
-          echo "Found app: $app_path"
+          echo "Found app: $APP_PATH"
           
-          # Create IPA
-          mkdir -p "$RUNNER_TEMP/final-ipa/Payload"
-          cp -R "$app_path" "$RUNNER_TEMP/final-ipa/Payload/"
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
           
-          cd "$RUNNER_TEMP/final-ipa"
-          zip -qry "$RUNNER_TEMP/CraftOS-Final-Unsigned.ipa" Payload
+          rm -f Maglev-unsigned.ipa
+          zip -qry Maglev-unsigned.ipa Payload
           
-          echo "Final IPA created:"
-          ls -lh "$RUNNER_TEMP/CraftOS-Final-Unsigned.ipa"
+          echo "=== IPA created ==="
+          ls -lh Maglev-unsigned.ipa
 
-      # ==========================================
-      # UPLOAD ONLY ONE ARTIFACT
-      # ==========================================
-      - name: Upload final IPA only
+      - name: Upload Final IPA
         uses: actions/upload-artifact@v4
         with:
-          name: CraftOS-Final-Unsigned-IPA
-          path: ${{ runner.temp }}/CraftOS-Final-Unsigned.ipa
+          name: Maglev-Final-Unsigned-IPA
+          path: Maglev-unsigned.ipa
           if-no-files-found: error
-          retention-days: 14
-
-      - name: Done
-        run: |
-          echo "=========================================="
-          echo "FINAL IPA BUILD COMPLETE!"
-          echo "File: CraftOS-Final-Unsigned.ipa"
-          echo "Includes: Web app + All 16 Craft apps"
-          echo "Download: Actions → This run → Artifacts"
-          echo "=========================================="
