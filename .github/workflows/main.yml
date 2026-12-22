@@ -582,9 +582,38 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          WORKSPACE=$(ls ios/*.xcworkspace | head -1)
+          echo "── Workspaces in ios/ ──"
+          ls -la ios/ | grep -E 'xcworkspace|\.xcodeproj' || true
+
+          # Use -d so ls returns the DIRECTORY name, not its contents
+          WORKSPACE=$(ls -d ios/*.xcworkspace 2>/dev/null | head -1)
+          if [ -z "$WORKSPACE" ]; then
+            echo "ERROR: no .xcworkspace found in ios/"
+            ls -la ios/
+            exit 1
+          fi
+          echo "Workspace: $WORKSPACE"
+
+          # List available schemes so we know the exact scheme name
+          echo "── Available schemes ──"
+          xcodebuild -workspace "$WORKSPACE" -list || true
+
+          # Pick the scheme that matches the workspace basename
           SCHEME=$(basename "$WORKSPACE" .xcworkspace)
-          echo "Workspace: $WORKSPACE  Scheme: $SCHEME"
+          echo "Trying scheme: $SCHEME"
+
+          # Verify the scheme actually exists; if not, fall back to the
+          # first scheme xcodebuild reports for the workspace.
+          if ! xcodebuild -workspace "$WORKSPACE" -list 2>/dev/null | \
+               awk '/Schemes:/{f=1;next} f && NF{print $1}' | \
+               grep -qx "$SCHEME"; then
+            echo "Scheme '$SCHEME' not found — using first available"
+            SCHEME=$(xcodebuild -workspace "$WORKSPACE" -list 2>/dev/null | \
+                     awk '/Schemes:/{f=1;next} f && NF{print $1}' | head -1)
+            [ -z "$SCHEME" ] && { echo "ERROR: no scheme found"; exit 1; }
+            echo "Using scheme: $SCHEME"
+          fi
+
           xcodebuild -workspace "$WORKSPACE" -scheme "$SCHEME" -configuration Release \
             -sdk iphoneos -archivePath "$PWD/build/Maglev.xcarchive" archive \
             CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
